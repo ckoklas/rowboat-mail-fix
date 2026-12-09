@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -10,6 +10,9 @@ import path from "path";
 process.env.ROWBOAT_WORKDIR = fs.mkdtempSync(path.join(os.tmpdir(), "x-classification-stamp-test-"));
 const { stampClassificationFrontmatter } = await import("./sync_gmail.js");
 const { emailAdmission } = await import("./build_graph.js");
+const { writeEmailMarkdownIfChanged } = await import("./email/markdown_mirror.js");
+const { emailMarkdownPath } = await import("./email/store.js");
+const { markFileAsProcessed, hasFileChanged } = await import("./graph_state.js");
 type GmailThreadSnapshot = import("./sync_gmail.js").GmailThreadSnapshot;
 
 const SYNC_DIR = path.join(process.env.ROWBOAT_WORKDIR, "gmail_sync");
@@ -87,5 +90,45 @@ describe("stampClassificationFrontmatter", () => {
 
     it("is a no-op when the thread has no markdown mirror", () => {
         expect(() => stampClassificationFrontmatter("missing-thread", snapshot())).not.toThrow();
+    });
+});
+
+// Gmail path (the provider write is `writeEmailMarkdownIfChanged` in
+// processThread, followed by the stamp from buildAndCacheSnapshot). Adapted
+// from rowboatlabs/rowboat#1313: two cycles three minutes apart over an
+// unchanged thread must leave identical bytes and an unchanged graph state.
+describe("sync cycle over an unchanged thread", () => {
+    it("leaves the markdown byte-identical, so the graph builder does not re-queue it", () => {
+        vi.useFakeTimers();
+        try {
+            const p = emailMarkdownPath("t-cycle");
+            fs.mkdirSync(SYNC_DIR, { recursive: true });
+            vi.setSystemTime(new Date("2026-11-05T09:00:00Z"));
+            writeEmailMarkdownIfChanged(p, BODY);
+            stampClassificationFrontmatter("t-cycle", snapshot());
+            const first = fs.readFileSync(p, "utf-8");
+            expect(emailAdmission(first)).toBe("process");
+            const state = { processedFiles: {}, lastBuildTime: new Date(0).toISOString() };
+            markFileAsProcessed(p, state);
+
+            vi.setSystemTime(new Date("2026-11-05T09:03:00Z"));
+            writeEmailMarkdownIfChanged(p, BODY);
+            stampClassificationFrontmatter("t-cycle", snapshot());
+            expect(fs.readFileSync(p, "utf-8")).toBe(first);
+            expect(hasFileChanged(p, state)).toBe(false);
+
+            // A changed body is written bare, so the graph builder holds it
+            // until the new verdict is stamped.
+            const changed = BODY + "\n### From: Sarah\n\nFollow-up.\n";
+            writeEmailMarkdownIfChanged(p, changed);
+            expect(fs.readFileSync(p, "utf-8")).toBe(changed);
+            expect(emailAdmission(changed)).toBe("wait");
+
+            // A genuinely different verdict is still stamped (meaningful change).
+            stampClassificationFrontmatter("t-cycle", snapshot({ knowledge: "skip" }));
+            expect(emailAdmission(fs.readFileSync(p, "utf-8"))).toBe("skip");
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
