@@ -162,6 +162,7 @@ export async function syncCustomLabelsFromInstructions(instructions: string): Pr
         prompt: text,
         schema: ExtractedLabels,
         retry: true,
+        boundedRetry: true,
         generateOptions: reasoning,
     }));
 

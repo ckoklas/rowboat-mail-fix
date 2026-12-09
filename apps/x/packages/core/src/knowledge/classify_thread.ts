@@ -7,6 +7,14 @@ import { noteGmailSuccess } from './gmail-rate-limit.js';
 import { WorkDir } from '../config/config.js';
 import { createLanguageModel } from '../models/models.js';
 import { generateObjectSafe } from '../models/structured.js';
+import {
+    BackgroundAiCooldownError,
+    activeCooldown,
+    configKey,
+    noteBackgroundSuccess,
+    providerKey,
+    recordBackgroundFailure,
+} from './background_ai_backoff.js';
 import { directCallReasoningOptions } from '../models/reasoning.js';
 import {
     getKgModel,
@@ -139,6 +147,10 @@ export interface Classification {
 // The category enum is built per call from the label registry, so labels the
 // user defines in their instructions become valid classifier outputs without
 // a code change.
+// Background AI backoff scope for the classifier (see background_ai_backoff.ts).
+const CLASSIFIER_SCOPE = 'email_classifier';
+let classifierFailuresInRow = 0;
+
 function buildClassificationSchema(labelIds: string[]) {
     return z.object({
         importance: z.enum(['important', 'other']).describe('important = real correspondence, action-required, or content worth referencing later. other = newsletters, marketing, automated notifications, transactional receipts, cold outreach.'),
@@ -305,6 +317,14 @@ export async function classifyThread(
     }
 
     try {
+        // While the provider is paused (quota, throttling, auth) or this request
+        // shape is being rejected, do not call the model: every thread in a sync
+        // would otherwise produce its own failing call. The failure path below
+        // already leaves the thread unclassified for the sweep to retry.
+        const kg = await getKgModel();
+        const paused = activeCooldown([providerKey(kg), configKey(kg, CLASSIFIER_SCOPE)]);
+        if (paused) throw new BackgroundAiCooldownError(paused.key, paused.untilMs, paused.kind);
+
         const styleGuide = readEmailStyleGuide();
         const calendar = readUpcomingCalendar();
 
@@ -349,8 +369,12 @@ export async function classifyThread(
             prompt: buildPrompt(snapshot, userEmail, styleGuide, calendar),
             schema: buildClassificationSchema(labels.map((l) => l.id)),
             retry: true,
+            boundedRetry: true,
             generateOptions: reasoning,
         }));
+
+        classifierFailuresInRow = 0;
+        noteBackgroundSuccess({ provider, model: modelId }, [], CLASSIFIER_SCOPE);
 
         captureLlmUsage({
             useCase: 'knowledge_sync',
@@ -379,7 +403,13 @@ export async function classifyThread(
         }
         return out;
     } catch (err) {
-        console.warn(`[Email classifier] LLM call failed for thread ${snapshot.threadId}:`, err);
+        if (!(err instanceof BackgroundAiCooldownError)) {
+            console.warn(`[Email classifier] LLM call failed for thread ${snapshot.threadId}:`, err);
+            try {
+                const decision = recordBackgroundFailure(err, { model: await getKgModel(), scope: CLASSIFIER_SCOPE, failuresInRun: classifierFailuresInRow });
+                classifierFailuresInRow = decision.action === 'stop' ? 0 : classifierFailuresInRow + 1;
+            } catch { /* recording is best-effort; the fail-open result below is unchanged */ }
+        }
         // Fail open on importance so real mail is never hidden, but leave
         // category/knowledge absent — callers must not stamp a verdict that
         // was never made (the sync sweep retries these threads later).
