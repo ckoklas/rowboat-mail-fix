@@ -35,6 +35,7 @@ import {
     parseAddressList,
     textToHtml,
 } from './email/store.js';
+import { writeEmailMarkdownIfChanged } from './email/markdown_mirror.js';
 import type {
     EmailProvider,
     ThreadActionResult,
@@ -630,7 +631,7 @@ async function processConversation(conversationId: string): Promise<SyncedThread
             mdContent += '\n---\n\n';
         }
 
-        fs.writeFileSync(emailMarkdownPath(conversationId), mdContent);
+        writeEmailMarkdownIfChanged(emailMarkdownPath(conversationId), mdContent);
         console.log(`[Outlook] Synced conversation: ${subject}`);
 
         try {
