@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { WorkDir } from '../config/config.js';
 import { runWhenPossible } from '../runtime/assembly/headless-app.js';
+import { BackgroundAiCooldownError } from '../knowledge/background_ai_backoff.js';
 import { asRunModelOptions, getKgModel } from '../models/defaults.js';
 import {
     loadConfig,
@@ -65,6 +66,11 @@ Process new items and use the user context above to identify yourself when draft
 
         console.log(`[PreBuilt] Agent ${agentName} completed successfully`);
     } catch (error) {
+        if (error instanceof BackgroundAiCooldownError) {
+            // Paused provider: not a failed run — keep the agent due so it runs when the pause ends.
+            console.log(`[PreBuilt] Agent ${agentName} deferred: ${error.message}`);
+            return;
+        }
         console.error(`[PreBuilt] Error running agent ${agentName}:`, error);
         // Still update last run time to prevent rapid retries on persistent errors
         setLastRunTime(agentName, new Date());

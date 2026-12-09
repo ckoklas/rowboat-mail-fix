@@ -163,3 +163,33 @@ describe('listCodexModels', () => {
         expect(result.providers[0]?.models.every((m) => m.reasoning === true)).toBe(true);
     });
 });
+
+// DIAGNOSTIC (2026-12-09, see docs): pins what actually goes on the wire for a
+// zod schema with optional fields, since the email classifier's schema has
+// them. OpenAI's strict structured outputs require every property to be listed
+// in `required`; this request lists `summary` but not as required. Whether the
+// Codex backend rejects that with an HTTP 400 is NOT established (no live call
+// was authorized) — this test records the request shape, it does not assert a fix.
+describe('codex structured-output request shape (diagnostic)', () => {
+    it('sends optional zod fields as non-required properties under strict json_schema', async () => {
+        const { z } = await import('zod');
+        const { generateObject } = await import('ai');
+        const { getCodexProvider } = await import('./codex.js');
+        let captured = '';
+        vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+            captured = String(init.body);
+            const completed = { type: 'response.completed', response: { id: 'r1', created_at: 1, model: 'm', output: [{ type: 'message', id: 'm1', role: 'assistant', content: [{ type: 'output_text', text: '{"a":"x"}', annotations: [] }] }], usage: { input_tokens: 1, output_tokens: 1 } } };
+            return new Response(`data: ${JSON.stringify(completed)}\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+        }));
+        try {
+            await generateObject({ model: getCodexProvider().languageModel('gpt-5.6-luna'), prompt: 'p', schema: z.object({ a: z.string(), b: z.string().optional() }) });
+        } finally {
+            vi.unstubAllGlobals();
+        }
+        const format = JSON.parse(captured).text.format;
+        expect(format.type).toBe('json_schema');
+        expect(format.strict).toBe(true);
+        expect(Object.keys(format.schema.properties)).toEqual(['a', 'b']);
+        expect(format.schema.required).toEqual(['a']);
+    });
+});

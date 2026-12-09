@@ -560,13 +560,14 @@ export async function processRowboatInstruction(
         '```',
     ].join('\n');
 
+    // A user-typed @rowboat instruction: never refused during a background pause (backoff: false).
     const { summary: rawResponse } = await runWhenPossible({
         agentId: INLINE_TASK_AGENT,
         message,
         useCase: 'knowledge_sync',
         subUseCase: 'inline_task_run',
         ...asRunModelOptions(await getKgModel()),
-    });
+    }, { backoff: false });
     if (!rawResponse) {
         return { instruction, schedule: null, scheduleLabel: null, response: null };
     }
