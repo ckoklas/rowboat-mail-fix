@@ -1,9 +1,19 @@
 import fs from 'fs';
 import path from 'path';
 import { WorkDir } from '../config/config.js';
-import { asRunModelOptions, getKgModel } from '../models/defaults.js';
+import { asRunModelOptions, getKgModel, type ModelSelection } from '../models/defaults.js';
 import { runWhenPossible, toolInputPaths } from '../runtime/assembly/headless-app.js';
 import { getErrorDetails } from '../application/lib/errors.js';
+import {
+    BackgroundAiCooldownError,
+    activeCooldown,
+    backoffPersistence,
+    configKey,
+    filterDeferredSources,
+    noteBackgroundSuccess,
+    providerKey,
+    recordBackgroundFailure,
+} from './background_ai_backoff.js';
 import { serviceLogger, type ServiceRunContext } from '../services/service_logger.js';
 import {
     loadState,
@@ -341,6 +351,58 @@ export function emailReplyGateBanner(filePath: string, content: string): string 
         : `> **REPLY-GATE (computed by the system, authoritative): the user has NOT sent any message in this thread — purely inbound.** You MUST NOT create ANY new note from this file — no People, no Organizations, no Projects, no Topics, no event notes. Not for the sender, and not for anyone or anything mentioned in the content (companies, speakers, events, products). No matter how important it sounds. Allowed: updating notes that already exist, and suggestion cards in suggested-topics.md. Sole exception: a calendar invite for a real 1:1/small-group meeting scheduled with the user by name may create the primary contact's note.`;
 }
 
+// --- Background AI backoff (2026-12-09) ---------------------------------------
+// A failed batch used to stay eligible and be re-attempted by the 15 s loop for
+// every source, every cycle. See background_ai_backoff.ts for the policy; here
+// are the three hooks: gate, record, and the once-per-deadline notice.
+
+async function kgModelOrNull(): Promise<ModelSelection | null> {
+    try {
+        return await getKgModel();
+    } catch {
+        return null; // not configured: the normal path reports it
+    }
+}
+
+function activeKgCooldown(model: ModelSelection, now: number = Date.now()) {
+    return activeCooldown([providerKey(model), configKey(model)], now);
+}
+
+let lastCooldownNoticeUntil = 0;
+function noticeCooldownOnce(c: { key: string; untilMs: number; kind: string }): void {
+    if (c.untilMs === lastCooldownNoticeUntil) return;
+    lastCooldownNoticeUntil = c.untilMs;
+    const persisted = backoffPersistence();
+    console.log(
+        `[GraphBuilder] Background AI paused for ${c.key} (${c.kind}) until ${new Date(c.untilMs).toISOString()}; pending sources are kept.` +
+        (persisted.persisted ? '' : ' WARNING: pause state could not be saved — enforced in this process only, lost on restart.'),
+    );
+}
+
+/** Record a failed batch; 'stop' ends the queue for this run (the rest stays pending). */
+async function handleBatchFailure(
+    error: unknown,
+    batch: { path: string; content: string }[],
+    failuresInRun: number,
+): Promise<'stop' | 'continue'> {
+    const model = await kgModelOrNull();
+    if (!model) return 'continue';
+    const decision = recordBackgroundFailure(error, {
+        model,
+        sourcePath: batch[0]?.path,
+        sourceContent: batch[0]?.content,
+        failuresInRun,
+    });
+    if (decision.scope !== 'none') {
+        console.warn(
+            `[GraphBuilder] Background AI ${decision.failure.kind}${decision.failure.status ? ` (${decision.failure.status})` : ''}: ` +
+            `${decision.action === 'stop' ? `pausing ${decision.scope}` : 'deferring source'}` +
+            `${decision.untilMs ? ` until ${new Date(decision.untilMs).toISOString()}` : ''}: ${decision.failure.message}`,
+        );
+    }
+    return decision.action;
+}
+
 /**
  * Run note creation agent on a batch of files to extract entities and create/update notes
  */
@@ -353,6 +415,12 @@ async function createNotesFromBatch(
     if (!fs.existsSync(NOTES_OUTPUT_DIR)) {
         fs.mkdirSync(NOTES_OUTPUT_DIR, { recursive: true });
     }
+
+    // Gate before building the (large) prompt: while the provider is paused the
+    // model is not called at all.
+    const selection = await getKgModel();
+    const paused = activeKgCooldown(selection);
+    if (paused) throw new BackgroundAiCooldownError(paused.key, paused.untilMs, paused.kind);
 
     const suggestedTopicsContent = readSuggestedTopicsFile();
 
@@ -411,9 +479,10 @@ async function createNotesFromBatch(
         message,
         useCase: 'knowledge_sync',
         subUseCase: 'build_graph',
-        ...asRunModelOptions(await getKgModel()),
+        ...asRunModelOptions(selection),
         throwOnError: true,
     });
+    noteBackgroundSuccess(selection, files.map((f) => f.path));
 
     // Created/modified paths come from the durable turn state instead of
     // streaming bus subscriptions.
@@ -466,6 +535,7 @@ async function buildGraphWithFiles(
     const notesCreated = new Set<string>();
     const notesModified = new Set<string>();
     let hadError = false;
+    let failuresInRun = 0;
 
     // Process files in batches
     for (let i = 0; i < contentFiles.length; i += BATCH_SIZE) {
@@ -537,7 +607,10 @@ async function buildGraphWithFiles(
                     context: { batchNumber },
                 });
             }
-            // Continue with next batch (without saving state for failed batch)
+            // The failed source stays pending (not marked processed). Decide
+            // whether the rest of the queue should still be attempted.
+            if (await handleBatchFailure(error, batch, failuresInRun) === 'stop') break;
+            failuresInRun++;
         }
     }
 
@@ -596,7 +669,9 @@ async function processVoiceMemosForKnowledge(): Promise<boolean> {
     const state = loadState();
 
     // Get unprocessed voice memos from knowledge/Voice Memos/
-    const unprocessedFiles = getUnprocessedVoiceMemos(state);
+    let unprocessedFiles = getUnprocessedVoiceMemos(state);
+    const voiceModel = await kgModelOrNull();
+    if (voiceModel) unprocessedFiles = filterDeferredSources(unprocessedFiles, voiceModel).runnable;
 
     if (unprocessedFiles.length === 0) {
         console.log(`[GraphBuilder] No unprocessed voice memos found`);
@@ -649,6 +724,7 @@ async function processVoiceMemosForKnowledge(): Promise<boolean> {
     const notesCreated = new Set<string>();
     const notesModified = new Set<string>();
     let hadError = false;
+    let failuresInRun = 0;
 
     for (let i = 0; i < contentFiles.length; i += BATCH_SIZE) {
         const batch = contentFiles.slice(i, i + BATCH_SIZE);
@@ -708,6 +784,8 @@ async function processVoiceMemosForKnowledge(): Promise<boolean> {
                 error: getErrorDetails(error),
                 context: { batchNumber },
             });
+            if (await handleBatchFailure(error, batch, failuresInRun) === 'stop') break;
+            failuresInRun++;
         }
     }
 
@@ -749,6 +827,17 @@ export async function processAllSources(): Promise<void> {
         }
     } catch (error) {
         console.error('[GraphBuilder] Error syncing Slack knowledge sources:', error);
+    }
+
+    // While the provider is paused (quota, throttling, auth, bad model) no AI
+    // work is attempted; sources stay pending and resume when the pause ends.
+    const kgModel = await kgModelOrNull();
+    if (kgModel) {
+        const paused = activeKgCooldown(kgModel);
+        if (paused) {
+            noticeCooldownOnce(paused);
+            return;
+        }
     }
 
     // Process voice memos first (they get moved to knowledge/)
@@ -797,6 +886,10 @@ export async function processAllSources(): Promise<void> {
                 });
                 saveState(state);
             }
+
+            // Sources deferred after a deterministic AI failure are skipped until
+            // their content or the model config changes, or their retry time.
+            if (kgModel) filesToProcess = filterDeferredSources(filesToProcess, kgModel).runnable;
 
             if (filesToProcess.length > 0) {
                 console.log(`[GraphBuilder] Found ${filesToProcess.length} new/changed files in ${source.id}`);
@@ -938,6 +1031,10 @@ export async function curateNotes(): Promise<void> {
     const state = loadState();
     const last = state.lastCurationTime ? new Date(state.lastCurationTime).getTime() : 0;
     if (Date.now() - last < CURATION_INTERVAL_MS) return;
+
+    // While the provider is paused, do NOT stamp: the whole day's curation would be skipped.
+    const curationModel = await kgModelOrNull();
+    if (curationModel && activeKgCooldown(curationModel)) return;
 
     const candidates = findCurationCandidates();
     // Stamp the attempt time even when there is nothing to do, so we only scan daily.

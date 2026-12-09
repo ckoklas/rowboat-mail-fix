@@ -1,6 +1,7 @@
 import type { LanguageModel } from 'ai';
 import { events, PrefixLogger } from '@x/shared';
 import { generateObjectSafe } from '../models/structured.js';
+import { BackgroundAiCooldownError, noteProviderFailure, providerPaused } from '../knowledge/background_ai_backoff.js';
 import type { RowboatEvent } from '@x/shared/dist/events.js';
 import { captureLlmUsage } from '../analytics/usage.js';
 import { withUseCase, type UseCase } from '../analytics/use_case.js';
@@ -85,9 +86,18 @@ export async function routeBatch(
     const { model, modelId, providerName } = await opts.resolveModel();
     const systemPrompt = buildSystemPrompt(opts);
     const matched = new Set<string>();
+    const modelRef = { provider: providerName, model: modelId };
 
     for (let i = 0; i < targets.length; i += BATCH_SIZE) {
         const batch = targets.slice(i, i + BATCH_SIZE);
+        // Routing runs once per event per consumer: while the provider is paused (quota,
+        // throttling, auth) a burst of events must not each issue a failing call.
+        const paused = providerPaused(modelRef);
+        if (paused) {
+            // Raise (not return []): the event processor records the error on the event instead of
+            // silently treating the event as routed to nobody.
+            throw new BackgroundAiCooldownError(paused.key, paused.untilMs, paused.kind);
+        }
         try {
             const result = await withUseCase({ useCase: opts.useCase, subUseCase: 'routing' }, () => generateObjectSafe({
                 model,
@@ -95,6 +105,7 @@ export async function routeBatch(
                 prompt: buildPrompt(event, batch, opts.entityPlural),
                 schema: events.Pass1OutputSchema,
                 retry: true,
+                boundedRetry: true,
             }));
             captureLlmUsage({
                 useCase: opts.useCase,
@@ -108,6 +119,8 @@ export async function routeBatch(
             }
         } catch (err) {
             log.log(`event:${event.id} — Pass1 batch ${Math.floor(i / BATCH_SIZE)} failed: ${err instanceof Error ? err.message : String(err)}`);
+            noteProviderFailure(modelRef, err);
+            if (providerPaused(modelRef)) break; // provider-wide failure: the other batches would fail the same way
         }
     }
 
