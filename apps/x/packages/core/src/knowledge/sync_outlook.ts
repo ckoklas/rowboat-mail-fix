@@ -8,7 +8,7 @@ import { outlookCooldownInfo, outlookQuotaTight, outlookRateLimitCooldownMs } fr
 import { serviceLogger, type ServiceRunContext } from '../services/service_logger.js';
 import { limitEventItems } from './limit_event_items.js';
 import { formatTimestampForModel } from '@x/shared/dist/time.js';
-import { classifyThread, classifierPausedUntil } from './classify_thread.js';
+import { classifyThread, classifierPausedUntil, shouldStopRetryingDeferred } from './classify_thread.js';
 import {
     SYNC_DIR,
     CACHE_DIR,
@@ -1043,7 +1043,11 @@ async function sweepUnclassifiedSnapshots(llmBudget: number = 15): Promise<void>
         classified += 1;
         try {
             const classification = await classifyThread(entry.snapshot, userEmail, { skipDraft: true });
-            if (classification.deferredUntilMs) { pausedUntil = classification.deferredUntilMs; continue; }
+            if (classification.deferredUntilMs) {
+                pausedUntil = classification.deferredUntilMs;
+                if (shouldStopRetryingDeferred(threadId, classification.armedPause)) sweepSkip.add(threadId);
+                continue;
+            }
             if (!classification.category || !classification.knowledge) {
                 sweepSkip.add(threadId);
                 continue;

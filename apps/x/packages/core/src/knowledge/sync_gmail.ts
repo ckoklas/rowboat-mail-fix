@@ -9,7 +9,7 @@ import { gmailCooldownInfo, gmailQuotaTight, gmailRateLimitCooldownMs } from './
 import { serviceLogger, type ServiceRunContext } from '../services/service_logger.js';
 import { limitEventItems } from './limit_event_items.js';
 import { formatTimestampForModel } from '@x/shared/dist/time.js';
-import { classifyThread, classifierPausedUntil, getUserEmail } from './classify_thread.js';
+import { classifyThread, classifierPausedUntil, getUserEmail, shouldStopRetryingDeferred } from './classify_thread.js';
 import {
     SYNC_DIR,
     CACHE_DIR,
@@ -1301,6 +1301,11 @@ export async function sweepUnclassifiedMarkdown(auth: OAuth2Client, llmBudget: n
             continue;
         }
 
+        // Cached with an importance but no verdict (what a deferred thread looks like): the full path below
+        // would short-circuit on the valid cache and never classify it. The enrichment pass further down
+        // classifies it from the cache (and stamps this markdown), with no Gmail fetch.
+        if (cached?.importance && !cached.category) continue;
+
         if (pausedUntil) continue;
         if (classified >= llmBudget) continue;
         classified += 1;
@@ -1312,7 +1317,8 @@ export async function sweepUnclassifiedMarkdown(auth: OAuth2Client, llmBudget: n
                 if (!readCachedSnapshot(threadId)?.snapshot.category) {
                     // No verdict: a pause armed by this very call is a deferral, anything else a failure.
                     pausedUntil = await classifierPausedUntil();
-                    if (!pausedUntil) sweepSkip.add(threadId);
+                    // A pause that appeared during our own call was armed by it.
+                    if (!pausedUntil || shouldStopRetryingDeferred(threadId, true)) sweepSkip.add(threadId);
                 }
             } else {
                 // Not in the inbox cache (archived/pruned). Classify and stamp
@@ -1329,8 +1335,10 @@ export async function sweepUnclassifiedMarkdown(auth: OAuth2Client, llmBudget: n
                 if (classification.category) snapshot.category = classification.category;
                 if (classification.knowledge) snapshot.knowledge = classification.knowledge;
                 stampClassificationFrontmatter(threadId, snapshot);
-                if (classification.deferredUntilMs) pausedUntil = classification.deferredUntilMs;
-                else if (!classification.category) sweepSkip.add(threadId);
+                if (classification.deferredUntilMs) {
+                    pausedUntil = classification.deferredUntilMs;
+                    if (shouldStopRetryingDeferred(threadId, classification.armedPause)) sweepSkip.add(threadId);
+                } else if (!classification.category) sweepSkip.add(threadId);
             }
         } catch (err) {
             console.warn(`[Gmail] classification sweep failed for ${threadId}:`, err);
@@ -1360,7 +1368,11 @@ export async function sweepUnclassifiedMarkdown(auth: OAuth2Client, llmBudget: n
             classified += 1;
             try {
                 const classification = await classifyThread(entry.snapshot, userEmail, { skipDraft: true });
-                if (classification.deferredUntilMs) { pausedUntil = classification.deferredUntilMs; continue; }
+                if (classification.deferredUntilMs) {
+                    pausedUntil = classification.deferredUntilMs;
+                    if (shouldStopRetryingDeferred(threadId, classification.armedPause)) sweepSkip.add(threadId);
+                    continue;
+                }
                 if (!classification.category || !classification.knowledge) {
                     sweepSkip.add(threadId);
                     continue;
