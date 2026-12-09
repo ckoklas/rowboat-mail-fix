@@ -15,7 +15,7 @@ the email classifier, and event routing.
 | Knowledge extraction (note creation) | 15 s loop | `runWhenPossible` + graph policy | **Yes** | first failure stops the queue; per-source deferral |
 | Voice-memo extraction | same loop | same | **Yes** | |
 | Note curation | daily, ≤8 notes | `runWhenPossible` | **Yes** (provider pause) | does not stamp its daily timestamp while paused, so a pause cannot skip the whole day |
-| Email classification | every new/changed thread, sweep ≤15/tick | classifier gate | **Yes** | own request-shape scope; fails open as before |
+| Email classification (incl. the Outlook and Gmail sweeps) | every new/changed thread, sweep ≤15/tick | classifier gate | **Yes** | own request-shape scope; fails open as before. A pause is reported as a deferral: the sweeps fetch nothing, call nothing and never add the thread to their skip set, so deferred threads are classified by the first sweep after the pause ends (no restart) |
 | Email label / importance-rule extraction | on demand within sync | `generateObjectSafe` | Partial | opts in to bounded retry; no pause gate (low volume) |
 | Note tagging | interval | `runWhenPossible` | **Yes** | provider pause only when the provider is named (it is) |
 | Agent notes | interval | `runWhenPossible` | **Yes** | |

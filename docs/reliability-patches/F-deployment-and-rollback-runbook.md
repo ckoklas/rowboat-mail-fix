@@ -110,10 +110,47 @@ copies with the **unmodified base** (`scenarios/rollback_consume.test.ts`):
 | Initialization **in progress** (checkpoint, no usable cursor) | re-initializes with its own defective `$deltatoken=latest` flow, then repeated full syncs | keep ingestion paused; the corrected build must be redeployed to finish |
 | Initialization **completed** (usable cursor) | continues incrementally from the persisted cursor; already-processed mirrors are not requeued | none |
 | `pending_conversations` entry, conversation **from the last 2 days** | the old build's own recent-mail backfill re-mirrors it | none |
-| `pending_conversations` entry **older than 2 days** | cursor continues, but the old build never retries it: that change is not mirrored until the conversation next changes | targeted recovery: remove **only** `deltaLink` from `outlook_sync/sync_state.json` so the old build does its own bounded full sync (newest N messages); no other file is touched |
+| `pending_conversations` entry **older than 2 days** (including exhausted ones) | the identifiers are preserved, but the old build never retries them: that change is not mirrored until the conversation next changes | **targeted recovery: procedure A or B below** (never delete the delta cursor) |
 | Provider cooldown recorded (`knowledge_graph_backoff.json`) | does **not** honor it: it resumes the original retry storm against a throttled provider | keep automatic knowledge ingestion **paused** after rollback |
 | `blocked` inbox state | ignored; the old build runs its own (broken) initialization each cycle | keep ingestion paused |
 | New email already processed into notes | graph state and notes are untouched and readable | none — this information is legitimately retained |
+
+### Recovering recorded conversations (any age) — targeted, no cursor deletion
+
+The corrected build never drops a conversation it could not mirror. Its entries
+are in `outlook_sync/sync_state.json` under `pending_conversations` (each with
+`attempts`, `retry_at`, `last_error`, and `exhausted` once fast retries are spent;
+at most 200, ~150 bytes each). They are retried with backoff, then once a day. The
+sync activity feed and the log show a notice (counts only, no ids) when any are
+exhausted. Both procedures below were validated on isolated synthetic state.
+
+**A. Roll forward briefly, drain, then roll back (recommended; works for any age).**
+Run the corrected image against the same work directory with ingestion still
+paused, fix the underlying cause if there is one (for example free disk space), and
+create the empty file `outlook_sync/requeue_pending` in the work directory. On the next
+sync cycle (≈30 s) every recorded conversation is re-armed and retried immediately;
+the file is consumed. Wait until `pending_conversations` is gone from the state
+file, then roll back if needed. The cursor and every other mirror are untouched
+(tested: byte-identical), and the original build then reads the result and
+re-queues nothing that was already processed (only the newly mirrored
+conversation is new to the knowledge graph).
+
+**B. Original build only (no roll-forward possible).** Make the conversation
+re-enter Outlook's change feed from the mailbox side (for example flag then unflag
+the message, or mark it unread then read). The original build's next delta round
+reports it and mirrors it, whatever its age. No state edit, no cursor change, no full sync
+(tested). Do this only for the conversations you need.
+
+**If the recovery list is full** (200 conversations recorded, the log and the sync
+activity feed say "recovery list is full"): healthy mail in the same batch is still
+mirrored, but the cursor is held and the same batch replays until entries are
+resolved. Read `last_error` for each entry in `outlook_sync/sync_state.json`, fix the
+cause, and create `requeue_pending`. Entries that can never succeed (for example a
+conversation Graph permanently refuses) can be removed from `pending_conversations`
+while the container is stopped; that discards only that one recorded change.
+
+Do **not** recover by deleting `deltaLink`: the original full sync is bounded to the newest
+messages, so it cannot recover older conversations, and it discards the cursor.
 
 Procedure: stop `<core-container>`, recreate it from the retained `<core-image>`
 with the same configuration and volumes. **Keep ingestion paused when rolling

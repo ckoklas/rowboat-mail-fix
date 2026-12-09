@@ -192,3 +192,69 @@ No live Graph, mailbox or provider call; the live diagnostics are prepared but
 not run (docs H). The deployment's own image recipe is not in the repo; the
 generic headless image is **not** production-equivalent. Electron packaging
 smoke test not run.
+
+---
+
+# Final targeted correctness round (three P1 fixes) — supersedes earlier numbers
+
+Added as **new commits** on the published branches (`fix/outlook-delta`,
+`fix/ai-retry`); no history was rewritten and nothing was force-pushed.
+
+## What was fixed
+| ID | Problem | Fix (code) |
+|---|---|---|
+| P1-01 | a conversation whose change could not be mirrored was skipped (mirror write error, pathological body, non-retryable Graph status) while the cursor advanced, and an exhausted pending entry was deleted | `sync_outlook.ts`: every such failure is recorded in `pending_conversations`; the cursor advances only if the record is durably saved; exhausted entries are kept (daily retry, retried at once on change); counts-only notice; `outlook_sync/requeue_pending` re-arms all entries; at most 200 entries and a full list fails the run without advancing; the 15-minute backfill honours the recorded schedule |
+| P1-02 | a provider pause made the classifier return no verdict and both sweeps added the thread to an in-memory skip set until restart; Gmail fetched each thread before finding out | `classify_thread.ts` (`deferredUntilMs`, `classifierPausedUntil()`), `sync_outlook.ts` and `sync_gmail.ts` sweeps: nothing fetched/called/skipped while paused; resumes by itself |
+| P1-03 | rollback recovery relied on deleting `deltaLink`, whose bounded full sync cannot recover older conversations | procedures A (roll forward briefly + `requeue_pending`) and B (mailbox-side nudge for the original build) in docs F, validated on isolated synthetic state |
+
+## Regression tests (each fails on the published code where marked)
+- Outlook recovery (`sync_outlook_recovery.test.ts`, 12 tests; **8 fail on the published code**): exhausted retries retained (not deleted), bounded to one try per day, reported once without ids, recovery on change, `requeue_pending` recovery without cursor change, unremovable requeue file cannot loop, failed mirror write recorded then mirrored after the disk recovers, failure that cannot be recorded does not advance the cursor and is replayed, 403 recorded, 404 not, full list fails loudly and never drops, entry size bound.
+- Classification (**3 recovery tests fail on the published code**; 2 guards pass on both): Outlook end to end (real classifier + sweep; quota during new mail, no provider calls while paused, existing verdict and stamp untouched, deferred threads stamped after the pause without restart; genuine failure still skipped), Gmail enrichment path and unclassified-markdown path (no Gmail fetch while paused, thread not skipped, fetched after), classifier deferral signal.
+- P1-03: producer scenario (recorded conversation drained by the corrected build via `requeue_pending`, cursor and other mirrors byte-identical) and consumer checks on the **unmodified base** (7/7): nudge recovers a 10-day-old conversation without cursor change or full sync; the base reads the drained state and re-queues only the one new conversation.
+- Updated: the old test that asserted dropping after bounded attempts now asserts retention.
+
+## Revalidation on the final code (Docker, network off)
+| Check | Result |
+|---|---|
+| full gate on `deployment/stable`, runs 1 and 2 | 124 files, **1330 / 1330**; builds, `typecheck:core`, `lint` exit 0 (both runs) |
+| per-branch gates | outlook-delta 1198; ai-retry 1260 — green, typecheck + lint clean |
+| rehearsal on current upstream `85940ad8` (all fix commits + integration commits) | no conflicts; 124 files, **1330 / 1330** |
+| Harbor typecheck + tests | exit 0; 1220 pass, 1 upstream skip |
+| `apps/x` `npm test` (all workspaces) | exit 0; 2044 + 73 pass |
+| scenario C (real SIGKILL, built `dist/`) | resumes at page 3 |
+| baseline-vs-candidate metrics | unchanged |
+| rollback: candidate produces 6 states; unmodified base consumes | 10 / 10 and 7 / 7 |
+
+## Actual incremental footprint (published `ef008e1a` → this round)
+3 production files, **+237 / −65** lines (163 code-only), including the fixes from
+the review below: `sync_outlook.ts` (+161/−57), `classify_thread.ts` (+47/−2),
+`sync_gmail.ts` (+29/−6). Tests +706 lines. No new production files, no
+dependency, lockfile or protected-path change. Cumulative vs the base: 17 files,
++1493 / −91 (1046 code-only).
+
+## Remaining accepted limitations (unchanged scope)
+Scheduled agents without a named provider; meeting prep and summary; per-poll
+log noise in three loops; steady-state whole-inbox pruning; knowledge-index
+optimization; the unconfirmed Codex strict-schema hypothesis; no live Graph or
+provider evidence; the deployment's own image recipe is not in the repo.
+Specific to this round: a genuine (non-pause) classification failure is still
+skipped until restart, as before; recorded Outlook conversations beyond 200 stop
+sync loudly (by design, never silently).
+
+## Independent review of this round and resolution
+A fresh reviewer read the incremental diff (read-only). No P0.
+
+| Sev | Finding | Resolution |
+|---|---|---|
+| **P1** | Gmail sweep: a thread deferred during a pause (unstamped markdown + importance-only cache) was sent down the full path, which short-circuits on the valid cache and never classifies, then skip-listed — so "classified after the pause" failed for Gmail's main path | **fixed**: such threads go to the sweep's enrichment pass (classified from cache, markdown stamped, no Gmail fetch); test with the exact scenario (fails on the previous code) |
+| P2 | a thread whose own failure is provider-wide would be retried at every pause expiry forever, keeping AI paused almost continuously (regression of the deferral change) | **fixed**: three self-armed deferrals, then the sweeps stop retrying it; deferrals caused only by an already-active pause never count; tests on both providers (fail on the previous code) |
+| P2 | a full recovery list stalled healthy mail in the same batch; the notice only went to the console | **fixed**: batch finished, distinct `RecoveryListFullError`, activity-feed notice |
+| P2 | recorded conversations and `requeue_pending` were serviced only after a successful main step | **fixed**: serviced in every cycle (stands down while Graph is throttled) |
+| P2 | test mocks lacked the new export, silently killing the classification sweep in several suites | **fixed** (integration commit); the integration test now asserts the sweep ran; the requeue scenario now exhausts the entry first so it cannot pass vacuously |
+| P3 | stored failure text embedded the absolute work-dir path; silent requeue when nothing recorded | fixed |
+| P2 | failures after the mirror write (snapshot cache, attachment list/download) are swallowed, so the entry is cleared | **accepted, not a regression** (pre-existing); a mirror without a snapshot is not recovered by anything |
+| P2 | after a deferral only category/knowledge are restored; the fail-open `importance: important` is not replaced by the model's | **accepted** (pre-existing fail-open behavior; deferral makes it more common) |
+| P3 | exhausted retry is daily (a >30 min Graph outage puts conversations on it); `loadState()` treats a read error as empty; a deterministic non-Graph error during the fetch phase still aborts the run; `getKgModel` throwing leaves sweeps skip-listing; per-tick "deferred" log line | accepted/documented |
+One test of mine was vacuous (a module-level skip set made the bounded-retry
+assertion pass trivially); it was found by the reviewer's analysis and my own
+instrumentation, given its own conversation id, and now fails on the previous code.

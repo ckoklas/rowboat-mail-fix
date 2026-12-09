@@ -5,12 +5,18 @@ measured `git diff --numstat` against the base; "code-only" excludes comment
 and blank lines. Production code is reported separately from tests, docs and
 tooling.
 
-| Branch | Commit | Prod files | New prod files | Prod lines | Code-only | Test files / lines |
+| Branch | Commits | Prod files | New prod files | Prod lines | Code-only | Test files / lines |
 |---|---|---:|---:|---:|---:|---:|
-| `fix/email-mirror` | `fix(knowledge): preserve unchanged Gmail and Outlook email mirrors` | 4 | 1 | +51 / −12 | 26 | 3 / +289 |
-| `fix/outlook-delta` | `fix(outlook): make delta initialization resumable and reliable` | 1 | 0 | +445 / −34 | 319 | 2 / +690 |
-| `fix/ai-retry` | `fix(ai): bound background retries and respect provider cooldowns` | 13 | 2 | +795 / −15 | 569 | 8 / +1010 |
-| `deployment/stable` (all) | the three + integration commits | 17 | 3 | +1291 / −61 | ~914 | 14 / +2311 |
+| `fix/email-mirror` | 1 | 4 | 1 | +51 / −12 | 26 | 3 / +289 |
+| `fix/outlook-delta` | 3 | 1 | 0 | +558 / −56 | 394 | 3 / +1015 |
+| `fix/ai-retry` | 3 | 15 | 2 | +884 / −23 | 626 | 10 / +1318 |
+| `deployment/stable` (all) | 7 fix commits + integration | 17 | 3 | +1493 / −91 | 1046 | 17 / +3001 |
+
+**Latest correctness round** (the three P1 fixes plus the fixes from their
+independent review, added as new commits on the published branches): 3
+production files, **+237 / −65** lines (163 code-only), +706 test lines —
+`sync_outlook.ts` (+161/−57), `classify_thread.ts` (+47/−2), `sync_gmail.ts`
+(+29/−6). No new production files, dependencies or protected-path changes.
 
 History of the production footprint: first candidate +1009 / −50; after the
 second review and the hardening round +1291 / −61. The growth (+282 lines) is
