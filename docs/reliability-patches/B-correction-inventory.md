@@ -5,12 +5,17 @@ measured `git diff --numstat` against the base; "code-only" excludes comment
 and blank lines. Production code is reported separately from tests, docs and
 tooling.
 
-| Branch | Commit (candidate) | Prod files | New prod files | Prod lines | Code-only | Test files / lines |
+| Branch | Commit | Prod files | New prod files | Prod lines | Code-only | Test files / lines |
 |---|---|---:|---:|---:|---:|---:|
 | `fix/email-mirror` | `fix(knowledge): preserve unchanged Gmail and Outlook email mirrors` | 4 | 1 | +51 / −12 | 26 | 3 / +289 |
-| `fix/outlook-delta` | `fix(outlook): make delta initialization resumable and reliable` | 1 | 0 | +373 / −31 | 270 | 1 / +451 |
-| `fix/ai-retry` | `fix(ai): bound background retries and respect provider cooldowns` | 7 | 2 | +585 / −7 | 422 | 6 / +694 |
-| `deployment/stable` (all) | the three + 2 integration commits | 11 | 3 | +1009 / −50 | ~720 | 11 / +1702 |
+| `fix/outlook-delta` | `fix(outlook): make delta initialization resumable and reliable` | 1 | 0 | +441 / −33 | 318 | 2 / +670 |
+| `fix/ai-retry` | `fix(ai): bound background retries and respect provider cooldowns` | 9 | 2 | +720 / −11 | 516 | 8 / +938 |
+| `deployment/stable` (all) | the three + integration commits | 13 | 3 | +1212 / −56 | ~860 | 14 / +2219 |
+
+Previous candidate: +1009 / −50. The increase (+203 production lines) is entirely
+new required behavior, not rework: cooldown in-memory fallback and persistence
+reporting, the background-runner gate and event-routing gate, and Outlook's
+per-cycle budget, hard-limit blocked state and degraded refresh.
 
 No new dependencies, no lockfile or `package.json` change, nothing under
 `apps/harbor`, authentication, MCP, Spaces, Huddles or mobile, no SQL, no change
@@ -69,3 +74,42 @@ to the knowledge-note format or graph hashing.
    (`$deltatoken=latest`); with the delta fix it must serve the new flow.
 2. `reliability_integration.test.ts` and `ops/rowboat-fix/` tooling.
 Neither contains production code.
+
+## 5. Maintainability audit of the production code (final hardening)
+
+Method: read every added construct; for each ask (a) which failure it prevents,
+(b) whether an upstream abstraction already does it, (c) what is lost if
+removed. Reductions were made only where nothing was lost.
+
+**Done:** one shared 1–15 minute backoff ladder in `sync_outlook.ts` (was two
+copies with duplicated constants); the headless-runner observer split into two
+small functions; `ConversationTransientError`/`DeltaCursorError` kept as the
+only two new error types.
+
+**Reused upstream abstractions:** `parseRetryAfter` (`retry-after.ts`), the
+`GraphError` type, the PR #1156 cooldown (untouched), `graphFetch`,
+`serviceLogger`, `emailMarkdownPath`, the existing frontmatter stripper
+(moved, not duplicated), `WorkDir`. Nothing upstream persists cooldowns or
+classifies provider errors, so those are new by necessity.
+
+| Component | Lines (approx.) | Prevents | If removed | Verdict |
+|---|---:|---|---|---|
+| `sync_outlook`: walk + capture + promote + checkpoint | ~140 | the repeated full sync (the incident); crash recovery; cursor-before-backfill gap | defect returns | keep |
+| `sync_outlook`: cursor URL validation, repeated-link guard | ~25 | bearer token sent to a foreign host; infinite loop | security + hang | keep |
+| `sync_outlook`: `pending_conversations` retry list | ~80 | cursor advancing past a transient 5xx (invariant) | silent loss of a change | keep; **largest optional-looking piece**, mandated by "never advance past unprocessed changes" |
+| `sync_outlook`: id-only resolution | ~18 | silent skip if a cursor carries fewer fields | loss on foreign cursors | keep (review P0 defence in depth) |
+| `sync_outlook`: budget + blocked + degraded refresh | ~70 | unbounded per-cycle work; endless loop on huge inboxes | both return | keep (new requirement) |
+| `sync_outlook`: atomic state, init backoff | ~35 | torn state file; request storm on repeated failure | both | keep |
+| `ai-error.ts` | ~180 | text-only/blanket retry; needs structured + flattened-text parsing | no classification | keep; could shrink ~30 lines by dropping duck-typed status fields if only `APICallError` + the flattened text are ever seen |
+| `background_ai_backoff.ts` | ~330 | storm after quota/400; restart storm | storm | keep; per-source deferral (~60) is what keeps one bad file from pausing a whole model for up to a day |
+| in-memory fallback | ~45 | unwritable work dir silently disabling the pause | storm in that case | keep (new requirement) |
+| `build_graph.ts` gate + policy | ~100 | the incident loop | storm | keep |
+| `headless-app.ts` gate (+ `events/routing.ts`) | ~70 | every other unattended agent re-hitting a throttled provider | storm via other loops | keep; each is a handful of lines at an existing choke point |
+| `classify_thread.ts` gate | ~30 | per-thread failing calls during a sync | storm via classifier | optional: removing it leaves classifier calls (bounded by new mail volume) unprotected |
+| `structured.ts` `boundedRetry` | ~16 | doubled wire attempts on provider rejections | 2×–6× attempts | keep |
+
+Complexity retained deliberately: persisted state with crash-safe writes, the
+checkpoint/promote split, and the two backoff stores. Each exists because the
+failure it prevents was observed or is a stated invariant; none duplicates an
+upstream mechanism. What an owner could drop at a known cost is listed in the
+"optional" rows above and in [G](G-patch-retirement.md).

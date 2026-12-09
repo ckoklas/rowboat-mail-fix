@@ -28,8 +28,8 @@ const TERMINAL = `${G}?$deltatoken=TERM`;
 const requested: string[] = [];
 let deltaRound: unknown[] = [];
 let fullListCalls = 0;
-const oneMsg = (conv: string) => ({ id: `m-${conv}`, conversationId: conv, parentFolderId: 'inbox-id', isRead: false, isDraft: false, receivedDateTime: '2026-12-01T09:00:00Z', lastModifiedDateTime: '2026-12-01T10:00:00Z', subject: `S ${conv}`, from: { emailAddress: { name: 'A', address: 'a@example.test' } }, toRecipients: [], ccRecipients: [], hasAttachments: false, bodyPreview: 'p', body: { contentType: 'text', content: `body ${conv}` } });
-const mailboxMsgs = ['conv-A', 'conv-B', 'conv-C', 'conv-P'].map(oneMsg);
+const oneMsg = (conv: string, received = '2026-12-01T09:00:00Z') => ({ id: `m-${conv}`, conversationId: conv, parentFolderId: 'inbox-id', isRead: false, isDraft: false, receivedDateTime: received, lastModifiedDateTime: '2026-12-01T10:00:00Z', subject: `S ${conv}`, from: { emailAddress: { name: 'A', address: 'a@example.test' } }, toRecipients: [], ccRecipients: [], hasAttachments: false, bodyPreview: 'p', body: { contentType: 'text', content: `body ${conv}` } });
+let mailboxMsgs = ['conv-A', 'conv-B', 'conv-C'].map(oneMsg); // each test declares its mailbox; a conversation the fixture never had would be legitimately NEW mail
 const route = (url: string): unknown => {
   requested.push(url);
   const u = decodeURIComponent(url);
@@ -38,6 +38,9 @@ const route = (url: string): unknown => {
   const conv = u.match(/conversationId eq '([^']+)'/);
   if (conv) return { value: mailboxMsgs.filter((x) => x.conversationId === conv[1]) };
   if (u.startsWith('/me/messages?') && u.includes('orderby')) { fullListCalls++; return { value: mailboxMsgs }; }
+  // The old build's recent-mail backfill filters SERVER-side on receivedDateTime.
+  const since = u.match(/\$filter=receivedDateTime ge ([^&]+)/);
+  if (since && u.startsWith('/me/messages?')) return { value: mailboxMsgs.filter((x) => Date.parse(x.receivedDateTime) >= Date.parse(since[1])) };
   if (u.startsWith('/me/messages?') || u.startsWith('/me/mailFolders/inbox/messages?')) return { value: mailboxMsgs };
   if (/^\/me\/mailFolders\/[a-z]+\?\$select=id$/.test(u)) return { id: 'x-id' };
   if (u.startsWith('/me?')) return { mail: 'owner@example.test', displayName: 'Owner' };
@@ -61,6 +64,7 @@ async function boot(from: string): Promise<void> {
   requested.length = 0;
   deltaRound = [];
   fullListCalls = 0;
+  mailboxMsgs = ['conv-A', 'conv-B', 'conv-C'].map(oneMsg);
   runMock.mockReset().mockImplementation(async () => ({ turnId: 't', state: {}, outcome: { status: 'completed' }, summary: null }));
   vi.resetModules();
   const factory = await import('./outlook-client-factory.js');
@@ -110,8 +114,9 @@ describe('rollback: the ORIGINAL build opens state written by the corrected buil
 // Backward-READABLE is not the same as operationally CORRECT. Each case states what the
 // original build actually does with state the corrected build left behind.
 describe('rollback matrix: what the ORIGINAL build does with each corrected-build state', () => {
-  it('pending conversation: readable and cursor continues, but the old build never retries it (needs targeted recovery)', async () => {
+  it('pending conversation OLDER than 2 days: readable and cursor continues, but the old build never retries it (needs targeted recovery)', async () => {
     await boot(IN_PENDING);
+    mailboxMsgs = [...['conv-A', 'conv-B', 'conv-C'].map((c) => oneMsg(c)), oneMsg('conv-P', new Date(Date.now() - 10 * 86_400_000).toISOString())]; // exists on the server, older than the old build's 2-day recent backfill
     const before = readJson('outlook_sync/sync_state.json');
     expect(before.pending_conversations['conv-P']).toBeDefined();
     deltaRound = [{ id: 'm-conv-A', conversationId: 'conv-A', isDraft: false }]; // the {id,conversationId,isDraft} shape the new cursor returns
@@ -126,6 +131,13 @@ describe('rollback matrix: what the ORIGINAL build does with each corrected-buil
     await performSync();
     expect(fullListCalls).toBeGreaterThan(0);
     expect(fs.existsSync(path.join(WORKDIR, 'gmail_sync', 'conv-P.md'))).toBe(true); // recovered, no other file touched
+  });
+
+  it('pending conversation from the LAST 2 DAYS: the old build\'s own recent-mail backfill re-mirrors it, no intervention needed', async () => {
+    await boot(IN_PENDING);
+    mailboxMsgs = [...['conv-A', 'conv-B', 'conv-C'].map((c) => oneMsg(c)), oneMsg('conv-P', new Date().toISOString())];
+    await performSync();
+    expect(fs.existsSync(path.join(WORKDIR, 'gmail_sync', 'conv-P.md'))).toBe(true);
   });
 
   it('cooldown recorded + processed mail: state is intact, but the old build ignores the pause (keep ingestion paused)', async () => {

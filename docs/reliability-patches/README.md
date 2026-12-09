@@ -13,6 +13,9 @@ Rowboat (Apache-2.0), kept as separate branches and combined on
 | [E](E-upstream-maintenance-runbook.md) | receiving upstream updates; rehearsal |
 | [F](F-deployment-and-rollback-runbook.md) | owner-authorized deployment plan and rollback |
 | [G](G-patch-retirement.md) | when and how to drop each patch |
+| [H](H-controlled-live-diagnostics.md) | prepared (not run) live diagnostics: Graph response, Codex schema |
+| [I](I-background-ai-coverage.md) | which background AI services honor the cooldown |
+| [J](J-outlook-init-scalability.md) | Outlook initialization at 150k and 1M messages |
 
 Branches: `main` (mirror of upstream), `fix/email-mirror`, `fix/outlook-delta`,
 `fix/ai-retry`, `deployment/stable`. Tooling: `ops/rowboat-fix/`.
