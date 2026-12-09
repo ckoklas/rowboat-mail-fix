@@ -1,0 +1,16 @@
+# Generic, portable toolchain image for validating Rowboat corrective patches.
+# Contains NO source and NO credentials; source is bind-mounted read-only at /src
+# and rsynced into a named volume (/work) by run.sh. Node 22 matches CI and the
+# headless bundle target (apps/x/apps/server/scripts/build-headless.mjs).
+FROM node:22-trixie
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends rsync build-essential python3 git ca-certificates jq \
+ && rm -rf /var/lib/apt/lists/*
+ENV COREPACK_HOME=/opt/corepack
+RUN corepack enable && corepack prepare pnpm@10.20.0 --activate && chmod -R a+rX /opt/corepack
+ENV CI=true \
+    ELECTRON_SKIP_BINARY_DOWNLOAD=1 \
+    PNPM_HOME=/work/.pnpm-home \
+    npm_config_store_dir=/work/.pnpm-store \
+    HOME=/work/home
+WORKDIR /work

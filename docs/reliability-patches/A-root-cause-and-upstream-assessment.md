@@ -1,0 +1,93 @@
+# A. Root cause and upstream assessment
+
+Base for all analysis: upstream `23968a3865204236284f2e504801ac096dfe8865`
+(`rowboatlabs/rowboat` main, 2026-12-09). Line references are to that commit.
+"Confirmed" means demonstrated by code reading **and** a test that fails on the
+base; "suspected" means consistent with the evidence but not established.
+
+## Confirmed defects
+
+### 1. Unchanged email mirrors are rewritten and re-stamped every cycle
+- `sync_outlook.ts` `processConversation` and `sync_gmail.ts` `processThread`
+  call `fs.writeFileSync(mirror, body)` unconditionally. The body carries no
+  frontmatter, so the next step, `stampClassificationFrontmatter`
+  (`email/store.ts`), finds no stamp and writes a fresh `classified_at`.
+- `graph_state.ts` `hasFileChanged` compares mtime, then a SHA-256 of the whole
+  file. A new `classified_at` changes both, so an unchanged email is queued for
+  `note_creation` again.
+- Reproduction: `sync_outlook_mirror.test.ts` (fails on the base: mirror bytes
+  change on every unchanged cycle).
+- Upstream: issue #1480 (Gmail) and #1239 (Outlook) are open; PR #1509 (Gmail
+  only) and PR #1313 (Gmail + Outlook) are open and unmerged. This work adapts
+  both.
+
+### 2. Outlook delta initialization never yields a usable cursor
+- `fetchLatestDeltaLink` requested `/me/mailFolders/inbox/messages/delta
+  ?$deltatoken=latest` and kept only `@odata.deltaLink` of the first response.
+- Microsoft Graph documents `$deltatoken=latest` for Entra directory resources
+  and (as `token=latest`) OneDrive/SharePoint — **not** Outlook messages
+  (delta-query-overview). Message delta is per folder, must be walked through
+  `@odata.nextLink` to a terminal `@odata.deltaLink`, and a `$filter` on it is
+  capped at 5,000 messages (message-delta, delta-query-messages).
+- `@odata.nextLink` was never followed; an undefined cursor was persisted and
+  the run was reported complete; the next cycle saw no cursor and started
+  another full sync.
+- The production counters in the incident (16 full syncs started and
+  completed, 16 "missing delta link", 0 "acquisition failed") fit this: the
+  request succeeded and returned no `@odata.deltaLink`. **The actual Graph
+  response was never captured**, so this is consistent-with, not proven.
+- Reproduction: `sync_outlook_delta.test.ts` (18 of 21 fail on the base).
+
+### 3. Retry amplification in background AI
+- `generateObjectSafe(retry: true)` (used by the email classifier) retried
+  *any* error with a reinforced JSON instruction, including provider HTTP
+  400/401/429 — and each call carries the AI SDK's own retries (up to 6 wire
+  attempts per classification).
+- `build_graph.ts` left a failed source eligible and continued to the next
+  source; the 15 s loop re-attempted every pending source every cycle.
+- The agent runtime flattens provider errors into text
+  (`[status 429 — {body}]`, agent-runtime `errorMessage`), so a background
+  caller cannot see a structured status.
+- `codex.ts` `aggregateSseResponse` turned every in-stream failure into HTTP
+  502, which the AI SDK retries.
+
+### 4. Hazards found while fixing (all in `sync_outlook.ts`)
+- `graphFetch` attaches the bearer token to any `https://` URL, and cursor
+  URLs came straight from Graph responses or the state file.
+- State was written non-atomically; a truncated file reads as "fresh state".
+- A 5xx on one conversation fetch was skipped permanently while the cursor
+  advanced past it.
+- The delta page loop had no guard against a repeated `@odata.nextLink`.
+
+## Suspected / unresolved
+- **Provider schema rejection (HTTP 400 / "invalid schema").** The AI SDK sends
+  the classifier schema as `text.format = {type:"json_schema", strict:true}`
+  with `summary`/`draftResponse` in `properties` but not in `required`
+  (pinned by a diagnostic test in `codex.test.ts`). OpenAI's strict structured
+  outputs require every property in `required`, so a deterministic 400 is
+  plausible. **Not established for the Codex backend**: no live call was
+  authorized. No schema change was made. Proposed live check: see
+  [F](F-deployment-and-rollback-runbook.md) "Owner-authorized diagnostics".
+- The `gpt-6-luna` failures (502 turns) have no established cause; the model id
+  may be unavailable, but the counters do not show it.
+- Partial execution: a `note_creation` turn that fails after writing notes is
+  re-run later (at-least-once). A targeted reproduction was not built; the
+  corrections remove the main source of repeated attempts but do not make note
+  creation transactional.
+- Incident counters overlap and use different bases; no failure rate or token
+  saving is derived from them.
+
+## Upstream status (checked 2026-12-09)
+| Item | State |
+|---|---|
+| #1480, #1239 (issues) | open, no maintainer comment |
+| #1509, #1313 (mirror PRs) | open, unmerged |
+| #1156 (Graph throttling) | merged — preserved unchanged |
+| Outlook delta initialization | no upstream fix or PR found |
+| AI retry bounding / provider cooldown | no upstream fix or PR found |
+| main since the base | one commit (`2828c931`, Spaces UI); touches none of the patched files |
+
+## Not changed (by design)
+The shared agent runtime (Harbor package), model selection, interactive chat,
+the PR #1156 cooldown, calendar sync, note format, the graph hashing algorithm,
+and `curateNotes` (daily, at most 8 notes per run).

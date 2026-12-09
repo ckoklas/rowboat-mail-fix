@@ -1,0 +1,61 @@
+# C. Containerized development and test runbook
+
+Everything authoritative ran in disposable Docker containers built from
+`ops/rowboat-fix/`. No production data, credentials, volumes or Docker socket
+are involved. Resources created are labelled `rowboatfix=1` and project-named
+(`rowboatfix_*`); only those are ever removed.
+
+## Prerequisites
+Docker (tested 29.x), ~20 GB disk, ≥8 GB RAM. Do not use a production
+checkout: work in a separate clone or `git worktree`.
+
+## Toolchain image (no source, no credentials)
+```sh
+docker build -f ops/rowboat-fix/Dockerfile.dev -t rowboatfix-dev:node22 ops/rowboat-fix
+docker volume create --label rowboatfix=1 rowboatfix_work
+```
+Node 22 / pnpm 10.20.0 (CI uses 22 and pnpm 10) on Debian trixie. Trixie is
+required for git ≥ 2.42: one upstream test uses `git worktree add --orphan`.
+
+## How a tree is tested
+The host worktree is bind-mounted **read-only** at `/src`, rsynced into the
+volume (`node_modules`/`dist` preserved), and commands run in a throwaway
+container capped at 8 CPUs / 12 GB.
+```sh
+cd ops/rowboat-fix
+./setup-tree.sh <name> <worktree>          # network ON: pnpm installs (harbor first, then x)
+./full-gate.sh  <name> <worktree> [log]    # network OFF: builds, vitest, typecheck, lint
+./run-tests.sh  <name> <worktree> <vitest args>   # focused run, network OFF
+```
+`gate-steps.sh` is the gate: `npm run shared`, `spaces-client`, `core`, then
+`vitest run --maxWorkers=6`, `typecheck:core`, `lint`. **Keep `--maxWorkers`
+below the container CPU quota**: vitest otherwise spawns one worker per visible
+core and several upstream tests (5 s timeouts) fail under CPU throttling.
+
+## Release-candidate image
+```sh
+ops/rowboat-fix/build-rc.sh <repo> <commit> <upstream-base-sha>   # git archive of that commit only
+ops/rowboat-fix/rc-smoke.sh rowboat-headless-fix:<sha12>          # lifecycle check
+```
+`build-rc.sh` refuses to overwrite an existing tag and never touches running
+containers. `rc-smoke.sh` runs the image with `--network none`, no published
+ports, a disposable volume and synthetic data, and removes only what it made.
+
+## Mock providers
+No live service is contacted. Tests fake Microsoft Graph with a scripted
+router (`graphFetch` is spied), the model runtime (`runWhenPossible`) and the
+classifier; time uses `vi.useFakeTimers({ toFake: ['Date'] })` so hour-long
+cooldowns run instantly. Process restarts are real in `scenarios/scenario-c.*`
+(SIGKILL of the built `dist/`), and simulated by `vi.resetModules()` elsewhere.
+
+## Baseline vs corrected comparisons
+`scenarios/metrics/*.test.ts` import no new module; copy them into
+`apps/x/packages/core/src/knowledge/` of the base tree and of the candidate,
+run, and compare the printed `METRIC {...}` lines. Remove them afterwards.
+
+## Cleanup (project-scoped only)
+```sh
+docker ps -aq --filter label=rowboatfix=1 | xargs -r docker rm -f
+docker volume ls -q --filter label=rowboatfix=1 | xargs -r docker volume rm
+```
+Never run `docker system|volume|container|image prune`.
