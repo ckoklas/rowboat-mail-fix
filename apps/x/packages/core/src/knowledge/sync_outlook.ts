@@ -657,7 +657,8 @@ async function processConversation(conversationId: string): Promise<SyncedThread
 /** A short, single-line description of an error for the state file (no stack, bounded). */
 function errorBrief(error: unknown): string {
     const text = error instanceof Error ? `${(error as NodeJS.ErrnoException).code ?? error.name}: ${error.message}` : String(error);
-    return text.replace(/\s+/g, ' ').slice(0, 200);
+    // Local state only, but keep it free of absolute paths (they embed the home directory).
+    return text.split(WorkDir).join('<workdir>').replace(/\s+/g, ' ').slice(0, 200);
 }
 
 // --- Sync state ---
@@ -777,6 +778,14 @@ class DeltaCursorError extends Error {
     constructor(message: string) {
         super(message);
         this.name = 'DeltaCursorError';
+    }
+}
+
+/** The recovery list is full: a new failure cannot be recorded, so the cursor must be held. */
+class RecoveryListFullError extends Error {
+    constructor() {
+        super(`Outlook recovery list is full (${PENDING_MAX_ENTRIES} conversations need attention); sync is held until some are resolved`);
+        this.name = 'RecoveryListFullError';
     }
 }
 
@@ -1001,9 +1010,10 @@ async function processConversationTracked(conversationId: string): Promise<Synce
         const pending = { ...(state.pending_conversations ?? {}) };
         const prev = pending[conversationId];
         if (!prev && Object.keys(pending).length >= PENDING_MAX_ENTRIES) {
-            // Cannot record it, so the cursor must not move past it: fail the run, loudly.
-            console.error(`[Outlook] Recovery list is full (${PENDING_MAX_ENTRIES} conversations need attention); sync is paused until some are resolved. See outlook_sync/sync_state.json, or create outlook_sync/requeue_pending to retry them now.`);
-            throw error;
+            // Cannot record it, so the cursor must not move past it. Say so where the operator looks.
+            console.error(`[Outlook] Recovery list is full (${PENDING_MAX_ENTRIES} conversations need attention); sync is held until some are resolved. Investigate last_error in outlook_sync/sync_state.json, fix the cause, then create outlook_sync/requeue_pending.`);
+            await noticeAttention('Outlook sync is held: the recovery list is full. Fix the causes listed as last_error in outlook_sync/sync_state.json, then create outlook_sync/requeue_pending.', { recorded: Object.keys(pending).length });
+            throw new RecoveryListFullError();
         }
         const attempts = (prev?.attempts ?? 0) + 1;
         const exhausted = attempts > PENDING_MAX_ATTEMPTS;
@@ -1031,6 +1041,35 @@ function isRetryDue(p: PendingConversation, now: number): boolean {
 
 let lastAttentionNoticeAt = 0;
 
+/** One sync-activity notice per 6 h (counts only: never ids or cursors). */
+async function noticeAttention(message: string, details: Record<string, number>): Promise<void> {
+    if (Date.now() - lastAttentionNoticeAt < ATTENTION_NOTICE_EVERY_MS) return;
+    lastAttentionNoticeAt = Date.now();
+    try {
+        await serviceLogger.log({ type: 'progress', service: 'outlook', runId: 'outlook_pending_attention', level: 'warn', message, details });
+    } catch { /* best-effort: the console message already records it */ }
+}
+
+/**
+ * Process every conversation. A full recovery list must not stop HEALTHY conversations in the same
+ * batch from being mirrored: remember it, finish the batch, then raise it so the cursor is still held.
+ */
+async function processAll(ids: string[]): Promise<SyncedThread[]> {
+    const out: SyncedThread[] = [];
+    let listFull: RecoveryListFullError | undefined;
+    for (const id of ids) {
+        try {
+            const result = await processConversationTracked(id);
+            if (result) out.push(result);
+        } catch (error) {
+            if (error instanceof RecoveryListFullError) { listFull ??= error; continue; }
+            throw error;
+        }
+    }
+    if (listFull) throw listFull;
+    return out;
+}
+
 /**
  * Operator recovery + reporting for recorded conversations. Creating REQUEUE_FILE re-arms every
  * entry (attempts reset) for an immediate retry; it is deleted FIRST so a file that cannot be
@@ -1043,6 +1082,7 @@ async function serviceRecoveryList(): Promise<void> {
             console.warn('[Outlook] Could not remove outlook_sync/requeue_pending; ignoring the request until it can be removed:', err);
         }
         const state = loadState();
+        if (removed && !state.pending_conversations) console.log('[Outlook] requeue_pending found, but no conversations are recorded; nothing to retry.');
         if (removed && state.pending_conversations) {
             const now = new Date().toISOString();
             const rearmed = Object.fromEntries(Object.entries(state.pending_conversations).map(([id, p]) => [id, { ...p, attempts: 0, exhausted: undefined, retry_at: now }]));
@@ -1053,18 +1093,8 @@ async function serviceRecoveryList(): Promise<void> {
     const entries = Object.values(loadState().pending_conversations ?? {});
     const exhausted = entries.filter((p) => p.exhausted).length;
     if (exhausted > 0 && Date.now() - lastAttentionNoticeAt >= ATTENTION_NOTICE_EVERY_MS) {
-        lastAttentionNoticeAt = Date.now();
         console.warn(`[Outlook] ${exhausted} conversation(s) could not be mirrored after repeated attempts and are retried daily. To retry now, create the file outlook_sync/requeue_pending.`);
-        try {
-            await serviceLogger.log({
-                type: 'progress',
-                service: 'outlook',
-                runId: 'outlook_pending_attention',
-                level: 'warn',
-                message: `${exhausted} Outlook conversation(s) could not be mirrored and need attention; they are retried daily. Create outlook_sync/requeue_pending to retry now.`,
-                details: { exhausted, recorded: entries.length },
-            });
-        } catch { /* best-effort: the console warning already records it */ }
+        await noticeAttention(`${exhausted} Outlook conversation(s) could not be mirrored and need attention; they are retried daily. Create outlook_sync/requeue_pending to retry now.`, { exhausted, recorded: entries.length });
     }
 }
 
@@ -1076,12 +1106,7 @@ async function retryPendingConversations(): Promise<void> {
         .map(([id]) => id)
         .slice(0, PENDING_RETRIES_PER_CYCLE);
     if (ids.length === 0) return;
-    const synced: SyncedThread[] = [];
-    for (const id of ids) {
-        const result = await processConversationTracked(id);
-        if (result) synced.push(result);
-    }
-    await publishEmailSyncEvent(synced);
+    await publishEmailSyncEvent(await processAll(ids));
 }
 
 // --- Sync passes ---
@@ -1156,11 +1181,7 @@ async function fullSync(opts: { degraded?: boolean } = {}): Promise<void> {
             truncated: limited.truncated,
         });
 
-        const synced: SyncedThread[] = [];
-        for (const conversationId of conversationIds) {
-            const result = await processConversationTracked(conversationId);
-            if (result) synced.push(result);
-        }
+        const synced = await processAll(conversationIds);
 
         await publishEmailSyncEvent(synced);
         if (!opts.degraded) promoteDeltaCursor();
@@ -1245,11 +1266,7 @@ async function backfillMissingRecentConversations(lookbackDays: number): Promise
         }
     }
 
-    const synced: SyncedThread[] = [];
-    for (const conversationId of missing) {
-        const result = await processConversationTracked(conversationId);
-        if (result) synced.push(result);
-    }
+    const synced = await processAll(missing);
 
     saveState({ ...loadState(), last_recent_backfill: new Date().toISOString() });
     if (missing.length > 0) {
@@ -1324,11 +1341,7 @@ async function deltaSync(deltaLink: string): Promise<void> {
             truncated: limited.truncated,
         });
 
-        const synced: SyncedThread[] = [];
-        for (const conversationId of conversationIds) {
-            const result = await processConversationTracked(conversationId);
-            if (result) synced.push(result);
-        }
+        const synced = await processAll(conversationIds);
         // Notify for the delta-derived threads only — the older backfilled
         // threads merged below stay silent.
         notifyNewEmailThreads(synced.map((t) => t.threadId));
@@ -1557,6 +1570,7 @@ export async function performSync(): Promise<void> {
     }
 
     try {
+      try {
         const state = loadState();
         const cacheMissing = !fs.existsSync(CACHE_DIR) || fs.readdirSync(CACHE_DIR).length === 0;
         const gapMs = state.last_sync ? Date.now() - new Date(state.last_sync).getTime() : 0;
@@ -1593,8 +1607,14 @@ export async function performSync(): Promise<void> {
         } else {
             await deltaSync(state.deltaLink);
         }
-
-        await retryPendingConversations();
+      } finally {
+        // Recorded conversations (and the operator's requeue request) are serviced even in cycles where
+        // initialization / full sync throws or is backing off; a failure here must not mask the original.
+        // (Not while Graph is throttled: the shared PR #1156 cooldown may have just been armed.)
+        if (outlookRateLimitCooldownMs() === 0) {
+          try { await retryPendingConversations(); } catch (retryError) { console.error('[Outlook] Retrying recorded conversations failed:', retryError); }
+        }
+      }
 
         // Quota-tight: keep heavy maintenance passes paused during a cooldown
         // or the 60s grace right after one.
