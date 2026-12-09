@@ -148,6 +148,8 @@ export interface Classification {
      * callers must leave the thread eligible and try again after this epoch-ms time.
      */
     deferredUntilMs?: number;
+    /** With deferredUntilMs: THIS call's own failure armed the pause (vs. a pause that was already active). */
+    armedPause?: boolean;
 }
 
 // The category enum is built per call from the label registry, so labels the
@@ -412,6 +414,7 @@ export async function classifyThread(
         // A pause (already active, or armed by THIS failure) is a temporary deferral the sweeps must
         // not treat as a persistent classification failure.
         let deferredUntilMs: number | undefined;
+        let armedPause = false;
         if (err instanceof BackgroundAiCooldownError) {
             deferredUntilMs = err.untilMs;
         } else {
@@ -419,14 +422,31 @@ export async function classifyThread(
             try {
                 const decision = recordBackgroundFailure(err, { model: await getKgModel(), scope: CLASSIFIER_SCOPE, failuresInRun: classifierFailuresInRow });
                 classifierFailuresInRow = decision.action === 'stop' ? 0 : classifierFailuresInRow + 1;
-                if (decision.action === 'stop' && decision.untilMs !== undefined) deferredUntilMs = decision.untilMs;
+                if (decision.action === 'stop' && decision.untilMs !== undefined) { deferredUntilMs = decision.untilMs; armedPause = true; }
             } catch { /* recording is best-effort; the fail-open result below is unchanged */ }
         }
         // Fail open on importance so real mail is never hidden, but leave
         // category/knowledge absent — callers must not stamp a verdict that
         // was never made (the sync sweep retries these threads later).
-        return { importance: 'important', ...(deferredUntilMs !== undefined ? { deferredUntilMs } : {}) };
+        return { importance: 'important', ...(deferredUntilMs !== undefined ? { deferredUntilMs, ...(armedPause ? { armedPause } : {}) } : {}) };
     }
+}
+
+const selfArmedDeferrals = new Map<string, number>();
+const MAX_SELF_ARMED_DEFERRALS = 3;
+
+/**
+ * A thread whose OWN classification keeps arming a provider-wide pause (say, a request the provider
+ * throttles every time) must not be retried at every pause expiry forever: that would keep background AI
+ * paused almost continuously. After a few such deferrals the sweeps stop retrying it (until restart,
+ * like any other persistent failure). Deferrals caused only by an already-active pause never count.
+ */
+export function shouldStopRetryingDeferred(threadId: string, armedByThisCall: boolean | undefined): boolean {
+    if (!armedByThisCall) return false;
+    const n = (selfArmedDeferrals.get(threadId) ?? 0) + 1;
+    selfArmedDeferrals.set(threadId, n);
+    if (selfArmedDeferrals.size > 500) selfArmedDeferrals.delete(selfArmedDeferrals.keys().next().value as string);
+    return n >= MAX_SELF_ARMED_DEFERRALS;
 }
 
 /**

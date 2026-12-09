@@ -91,16 +91,45 @@ describe('Gmail sweep: cache enrichment path', () => {
   });
 });
 
-describe('Gmail sweep: unclassified markdown path', () => {
-  it('does not even fetch the thread from Gmail while paused, does not skip it, and fetches it after the pause', async () => {
-    store.writeCachedSnapshot('m1', 'h1', snap('m1'), 'gmail');
-    fs.writeFileSync(md('m1'), '# m1\n\nbody\n'); // no frontmatter, cached without a verdict
+describe('Gmail sweep: unclassified markdown path (the state a deferred thread is left in)', () => {
+  it('REVIEW P1: unstamped markdown + a cached importance-only entry is classified and STAMPED after the pause — never skipped, no Gmail fetch', async () => {
+    store.writeCachedSnapshot('m1', 'h1', snap('m1'), 'gmail'); // what the main sync leaves when classification was deferred
+    fs.writeFileSync(md('m1'), '# m1\n\nbody\n'); // no frontmatter: the graph builder is holding it
     (await import('./background_ai_backoff.js')).armCooldown('codex', { kind: 'quota', message: 'x' }, Date.now());
     for (let i = 0; i < 10; i++) { advance(30_000); await sweep(undefined as never); }
     expect(threadsGet).not.toHaveBeenCalled(); // no Gmail API quota spent during the pause
+    expect(generateMock).not.toHaveBeenCalled();
+    expect(fs.readFileSync(md('m1'), 'utf-8').startsWith('---')).toBe(false);
 
     advance(3 * HOUR);
+    generateMock.mockResolvedValue({ object: verdict, usage: undefined });
     await sweep(undefined as never);
-    expect(threadsGet).toHaveBeenCalledTimes(1); // eligible again: it was never added to sweepSkip
+    expect(generateMock).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(md('m1'), 'utf-8')).toMatch(/knowledge: extract/); // stamped: the graph builder can admit it
+    expect(store.readCachedSnapshot('m1')?.snapshot.category).toBe('correspondence');
+    expect(threadsGet).not.toHaveBeenCalled(); // classified from the cache; nothing refetched
+  });
+
+  it('a thread with NO cached importance still takes the full (fetch) path, and is fetched after the pause', async () => {
+    store.writeCachedSnapshot('m2', 'h1', { threadId: 'm2', threadUrl: '', messages: [] } as never, 'gmail');
+    fs.writeFileSync(md('m2'), '# m2\n\nbody\n');
+    (await import('./background_ai_backoff.js')).armCooldown('codex', { kind: 'quota', message: 'x' }, Date.now());
+    await sweep(undefined as never);
+    expect(threadsGet).not.toHaveBeenCalled();
+    advance(3 * HOUR);
+    await sweep(undefined as never);
+    expect(threadsGet).toHaveBeenCalledTimes(1); // eligible again: never added to sweepSkip while paused
+  });
+});
+
+describe('a thread whose own failure keeps arming a provider-wide pause stops being retried (review P2-1)', () => {
+  it('is retried a bounded number of times across pause expiries, not forever', async () => {
+    store.writeCachedSnapshot('loop1', 'h1', snap('loop1'), 'gmail');
+    generateMock.mockRejectedValue(new Error('Failed [status 429 — {"error":{"message":"request too large for tokens per minute"}}]'));
+    for (let round = 0; round < 40; round++) {
+      await sweep(undefined as never);
+      advance(20 * 60_000); // beyond even the capped 15-minute rate-limit pause
+    }
+    expect(generateMock.mock.calls.length).toBeLessThanOrEqual(3); // then it is skipped, so the provider is not re-paused forever
   });
 });
