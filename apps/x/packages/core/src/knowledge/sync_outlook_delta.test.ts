@@ -395,20 +395,20 @@ describe('Outlook incremental sync', () => {
     expect(fs.existsSync(mirror('c1'))).toBe(true);
   });
 
-  it('a conversation that keeps failing is dropped after a bounded number of attempts', async () => {
-    delta.set(TERMINAL, () => ({ value: [wire({ id: 'm1', conversationId: 'c1' })], '@odata.deltaLink': TERMINAL }));
-    convFetch = (c) => { if (c === 'c1') throw new GraphErrorCtor('Graph request failed (500)', 500); };
+  it('a conversation that keeps failing is NEVER dropped: fast retries are bounded, then it is kept for a slow daily retry', async () => {
+    let reported = false;
+    delta.set(TERMINAL, () => { const v = reported ? [] : [wire({ id: 'm1', conversationId: 'c1' })]; reported = true; return { value: v, '@odata.deltaLink': TERMINAL }; });
+    let fetches = 0;
+    convFetch = (c) => { if (c === 'c1') { fetches++; throw new GraphErrorCtor('Graph request failed (500)', 500); } };
     await performSync();
-    let attempts = 1;
-    expect(state().pending_conversations?.c1.attempts).toBe(attempts);
-    for (let i = 0; i < 12 && state().pending_conversations; i++) {
-      advance(16 * 60_000); // past the longest backoff
-      await performSync();
-      attempts++;
-    }
-    expect(state().pending_conversations).toBeUndefined(); // gave up…
-    expect(attempts).toBeLessThanOrEqual(6); // …after a bounded number of tries
+    for (let i = 0; i < 10; i++) { advance(16 * 60_000); await performSync(); }
+    const entry = state().pending_conversations?.c1;
+    expect(entry).toBeDefined(); // still recorded
+    expect(entry).toMatchObject({ exhausted: true });
     expect(state().deltaLink).toBeDefined();
+    const after = fetches;
+    advance(60 * 60_000); await performSync();
+    expect(fetches).toBe(after); // exhausted entries are not retried within the day
   });
 
   it('HTTP 429 mid-run does NOT advance the cursor (run-wide failure, whole batch retries)', async () => {
