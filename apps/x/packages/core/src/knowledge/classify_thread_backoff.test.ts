@@ -86,4 +86,29 @@ describe('classifyThread under provider failure', () => {
     }
     expect(generateMock).toHaveBeenCalledTimes(5);
   });
+
+  it('P1-02: a pause is reported as a DEFERRAL (deferredUntilMs), a genuine failure is not', async () => {
+    generateMock.mockImplementation(async () => { throw flattened(429, { error: { message: 'usage limit', resets_at: (T0 + 3_600_000) / 1000 } }); });
+    const first = await classifyThread(snapshot(1), 'owner@example.test');
+    expect(first.deferredUntilMs).toBeGreaterThan(T0); // the failing call armed the pause
+    const gated = await classifyThread(snapshot(2), 'owner@example.test');
+    expect(gated.deferredUntilMs).toBeGreaterThan(T0); // no call, deferred
+    expect(generateMock).toHaveBeenCalledTimes(1);
+
+    b.resetBackoffForTests(); fs.rmSync(path.join(WORKDIR, 'knowledge_graph_backoff.json'), { force: true });
+    generateMock.mockReset().mockImplementation(async () => { throw new Error('local failure'); });
+    const failed = await classifyThread(snapshot(3), 'owner@example.test');
+    expect(failed.deferredUntilMs).toBeUndefined(); // persistent failure, not a deferral
+    expect(failed.category).toBeUndefined();
+  });
+
+  it('P1-02: classifierPausedUntil reflects the pause without any model call', async () => {
+    const { classifierPausedUntil } = await import('./classify_thread.js');
+    expect(await classifierPausedUntil()).toBeNull();
+    b.armCooldown('codex', { kind: 'quota', retryAtMs: T0 + 3_600_000, message: 'x' }, T0);
+    expect(await classifierPausedUntil()).toBe(T0 + 3_600_000 + 5_000);
+    vi.setSystemTime(T0 + 2 * 3_600_000);
+    expect(await classifierPausedUntil()).toBeNull(); // ends by itself
+    expect(generateMock).not.toHaveBeenCalled();
+  });
 });
