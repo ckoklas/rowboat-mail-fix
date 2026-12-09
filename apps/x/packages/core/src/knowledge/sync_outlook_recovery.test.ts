@@ -245,24 +245,76 @@ describe('other conversation failures are recorded, never silently skipped', () 
   });
 });
 
+describe('recovery is serviced even when the main sync step fails or backs off', () => {
+  it('requeue_pending is consumed and recorded conversations are retried while delta initialization is backing off', async () => {
+    mailbox.push({ id: 'm3', conversationId: 'c3' });
+    delta = [mailbox[2]];
+    convError = throwStatus(503);
+    await performSync();
+    delta = [];
+    for (let i = 0; i < 8; i++) { advance(16 * MIN); await performSync(); }
+    expect(state().pending_conversations?.c3?.exhausted).toBe(true);
+
+    // Put the sync into "initialization is backing off" (no cursor, retry_after in the future).
+    const st = state() as Record<string, unknown>;
+    fs.writeFileSync(STATE_FILE, JSON.stringify({ ...st, deltaLink: undefined, delta_init: { phase: 'enumerating', pages: 1, started_at: new Date().toISOString(), failures: 2, retry_after: new Date(Date.now() + 10 * MIN).toISOString() } }));
+    convError = null;
+    fs.writeFileSync(REQUEUE, '');
+    advance(MIN); await performSync(); // takes the init-backoff early return
+    expect(fs.existsSync(REQUEUE)).toBe(false);
+    expect(fs.existsSync(mirror('c3'))).toBe(true);
+    expect(state().pending_conversations).toBeUndefined();
+  });
+
+  it('is NOT run while Graph is throttled (the shared cooldown is respected)', async () => {
+    mailbox.push({ id: 'm3', conversationId: 'c3' });
+    delta = [mailbox[2]];
+    convError = throwStatus(503);
+    await performSync();
+    delta = [];
+    const before = convFetches.c3;
+    const { noteOutlookRateLimit } = await import('./outlook-rate-limit.js');
+    advance(20 * MIN); // the retry is now due…
+    noteOutlookRateLimit('600'); // …but Graph is throttled for 10 more minutes
+    await performSync(); // performSync stands down
+    expect(convFetches.c3).toBe(before);
+    advance(11 * MIN); await performSync(); // throttle over: the due retry runs
+    expect(fs.existsSync(mirror('c3'))).toBe(false); // (still failing in this fixture)
+    expect(convFetches.c3).toBe(before + 1);
+  });
+
+  it('recorded failure text contains no absolute path', async () => {
+    mailbox.push({ id: 'm3', conversationId: 'c3' });
+    delta = [mailbox[2]];
+    const disk = failMirrorWrites();
+    await performSync();
+    disk.restore();
+    const e = state().pending_conversations?.c3;
+    expect(e?.last_error).toMatch(/ENOSPC/);
+    expect(e?.last_error).not.toContain(WORKDIR);
+  });
+});
+
 describe('persistent state stays bounded', () => {
   it('a full recovery list fails the run loudly instead of dropping or growing: the cursor does not advance', async () => {
     const full: Record<string, unknown> = {};
     for (let i = 0; i < 200; i++) full[`old-${i}`] = { attempts: 6, exhausted: true, first_failed_at: '2026-11-01T00:00:00Z', retry_at: new Date(Date.now() + 20 * HOUR).toISOString(), last_error: 'x' };
     fs.writeFileSync(STATE_FILE, JSON.stringify({ ...state(), pending_conversations: full }));
     const NEXT = `${G}?$deltatoken=NEXT`;
-    mailbox.push({ id: 'm3', conversationId: 'c3' });
-    delta = [mailbox[2]];
-    convError = throwStatus(503);
+    mailbox.push({ id: 'm3', conversationId: 'c3' }, { id: 'm4', conversationId: 'c4' });
+    delta = [mailbox[2], mailbox[3]]; // c3 fails permanently; c4 is healthy and comes AFTER it in the batch
+    convError = (c) => { if (c === 'c3') throw new GraphErrorCtor('Graph request failed (503)', 503); };
     const factory = await import('./outlook-client-factory.js');
     (factory.OutlookClientFactory.graphFetch as unknown as { mockImplementation: (f: (u: string) => unknown) => void }).mockImplementation(async (url: string) =>
       url === TERMINAL ? { value: delta.map(wire), '@odata.deltaLink': NEXT } : route(url));
     await performSync();
+    expect(fs.existsSync(mirror('c4'))).toBe(true); // a healthy conversation in the same batch is NOT stalled by the full list
     expect(state().deltaLink).toBe(TERMINAL); // not advanced past a change that could not be recorded
     expect(Object.keys(state().pending_conversations ?? {})).toHaveLength(200); // bounded, nothing dropped
     expect(state().pending_conversations?.['old-0']).toBeDefined();
     const errs = (console.error as unknown as { mock: { calls: unknown[][] } }).mock.calls.map((c) => c.join(' '));
     expect(errs.some((e) => /Recovery list is full/.test(e))).toBe(true);
+    expect(logMock.mock.calls.some((c) => c[0].runId === 'outlook_pending_attention')).toBe(true); // and the activity feed says so
   });
 
   it('entries are small: 200 recorded conversations stay well under 100 KB of state', async () => {
