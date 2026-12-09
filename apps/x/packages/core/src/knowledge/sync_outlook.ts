@@ -580,12 +580,12 @@ async function processConversation(conversationId: string): Promise<SyncedThread
             if (error.status === 401 || error.status === 429) throw error;
             // 5xx/408 are transient: record for bounded retry (see
             // processConversationTracked) rather than skip the change for good.
-            if (error.status >= 500 || error.status === 408) throw new ConversationTransientError(conversationId, error.status);
-            // Any other Graph status is specific to this conversation. Skip it —
-            // rethrowing would abort the run before the deltaLink advances, so
-            // one persistently failing conversation would block sync forever.
-            console.error(`[Outlook] Skipping conversation ${conversationId} (fetch failed):`, error);
-            return null;
+            if (error.status >= 500 || error.status === 408) throw new ConversationTransientError(conversationId, `Graph status ${error.status}`);
+            // Any other Graph status is specific to this conversation. Aborting the run would let one
+            // conversation block sync forever, but SKIPPING it would lose a change the cursor then moves
+            // past: record it (retried, never dropped) so the cursor can advance safely.
+            console.error(`[Outlook] Conversation ${conversationId} could not be fetched (Graph ${error.status}); recorded for retry.`);
+            throw new ConversationTransientError(conversationId, `Graph status ${error.status}`);
         }
         // Network-level failure — abort the run and retry next cycle.
         throw error;
@@ -645,11 +645,19 @@ async function processConversation(conversationId: string): Promise<SyncedThread
 
         return { threadId: conversationId, markdown: mdContent };
     } catch (error) {
-        // Deterministic processing failures (pathological bodies, disk errors)
-        // must not stall deltaLink advancement — skip the conversation.
-        console.error(`[Outlook] Skipping conversation ${conversationId} (processing failed):`, error);
-        return null;
+        // A processing failure (pathological body, or a mirror write error such as a full or
+        // read-only disk) means the change was NOT mirrored. Skipping it would let the cursor move
+        // past it for good, so record it for retry instead (processConversationTracked); the cursor
+        // advances only if that record is durably saved.
+        console.error(`[Outlook] Conversation ${conversationId} could not be processed; recorded for retry:`, error);
+        throw new ConversationTransientError(conversationId, errorBrief(error));
     }
+}
+
+/** A short, single-line description of an error for the state file (no stack, bounded). */
+function errorBrief(error: unknown): string {
+    const text = error instanceof Error ? `${(error as NodeJS.ErrnoException).code ?? error.name}: ${error.message}` : String(error);
+    return text.replace(/\s+/g, ' ').slice(0, 200);
 }
 
 // --- Sync state ---
@@ -685,8 +693,15 @@ interface DeltaInitState {
 interface PendingConversation {
     attempts: number;
     first_failed_at: string;
-    /** Not retried before this time (bounded exponential backoff). */
+    /** Not retried before this time (bounded exponential backoff; daily once exhausted). */
     retry_at: string;
+    /**
+     * Fast retries are spent. The conversation is NEVER dropped: it stays recorded, is retried
+     * once a day, and is retried at once when it next changes or the operator asks (REQUEUE_FILE).
+     */
+    exhausted?: boolean;
+    /** Short, URL-free description of the last failure (state file only; for the operator). */
+    last_error?: string;
 }
 
 interface OutlookSyncState {
@@ -752,6 +767,11 @@ const INIT_FAILURES_BEFORE_RESTART = 5;
 const PENDING_MAX_ENTRIES = 200;
 const PENDING_MAX_ATTEMPTS = 5;
 const PENDING_RETRIES_PER_CYCLE = 10;
+const EXHAUSTED_RETRY_MS = 24 * 60 * 60 * 1000;
+const ATTENTION_NOTICE_EVERY_MS = 6 * 60 * 60 * 1000;
+// Operator recovery: create this (empty) file in the work dir's outlook_sync/ and the next sync
+// cycle re-arms every recorded conversation for an immediate retry. No restart, no state edits.
+const REQUEUE_FILE = path.join(STATE_DIR, 'requeue_pending');
 
 class DeltaCursorError extends Error {
     constructor(message: string) {
@@ -760,10 +780,10 @@ class DeltaCursorError extends Error {
     }
 }
 
-/** A conversation fetch failed in a way worth retrying (5xx/408), not skipping. */
+/** A conversation could not be mirrored for a reason worth recording and retrying (not skipping). */
 class ConversationTransientError extends Error {
-    constructor(readonly conversationId: string, readonly status: number) {
-        super(`Graph conversation fetch failed transiently (${status})`);
+    constructor(readonly conversationId: string, readonly reason: string) {
+        super(`Conversation could not be mirrored: ${reason}`);
         this.name = 'ConversationTransientError';
     }
 }
@@ -980,33 +1000,79 @@ async function processConversationTracked(conversationId: string): Promise<Synce
         const state = loadState();
         const pending = { ...(state.pending_conversations ?? {}) };
         const prev = pending[conversationId];
-        const attempts = (prev?.attempts ?? 0) + 1;
-        if (attempts > PENDING_MAX_ATTEMPTS) {
-            delete pending[conversationId];
-            console.warn(`[Outlook] Giving up on conversation ${conversationId} after ${PENDING_MAX_ATTEMPTS} transient failures; it will sync again when it next changes.`);
-        } else if (!prev && Object.keys(pending).length >= PENDING_MAX_ENTRIES) {
+        if (!prev && Object.keys(pending).length >= PENDING_MAX_ENTRIES) {
+            // Cannot record it, so the cursor must not move past it: fail the run, loudly.
+            console.error(`[Outlook] Recovery list is full (${PENDING_MAX_ENTRIES} conversations need attention); sync is paused until some are resolved. See outlook_sync/sync_state.json, or create outlook_sync/requeue_pending to retry them now.`);
             throw error;
-        } else {
-            pending[conversationId] = {
-                attempts,
-                first_failed_at: prev?.first_failed_at ?? new Date().toISOString(),
-                retry_at: new Date(Date.now() + backoffMs(attempts)).toISOString(),
-            };
-            console.warn(`[Outlook] Conversation ${conversationId} failed transiently (attempt ${attempts}/${PENDING_MAX_ATTEMPTS}); will retry.`);
         }
-        saveState({ ...state, pending_conversations: Object.keys(pending).length ? pending : undefined });
+        const attempts = (prev?.attempts ?? 0) + 1;
+        const exhausted = attempts > PENDING_MAX_ATTEMPTS;
+        if (exhausted && !prev?.exhausted) {
+            console.warn(`[Outlook] Conversation ${conversationId} still fails after ${PENDING_MAX_ATTEMPTS} attempts; kept for a daily retry and for operator recovery (it is not dropped).`);
+        }
+        pending[conversationId] = {
+            attempts,
+            first_failed_at: prev?.first_failed_at ?? new Date().toISOString(),
+            retry_at: new Date(Date.now() + (exhausted ? EXHAUSTED_RETRY_MS : backoffMs(attempts))).toISOString(),
+            ...(exhausted ? { exhausted: true } : {}),
+            last_error: error.reason.slice(0, 200),
+        };
+        if (!exhausted) console.warn(`[Outlook] Conversation ${conversationId} failed (attempt ${attempts}/${PENDING_MAX_ATTEMPTS}); will retry.`);
+        saveState({ ...state, pending_conversations: pending });
         return null;
     }
 }
 
+/** Is a recorded conversation due for another attempt? (Passed, or implausibly far ahead: a skewed clock.) */
+function isRetryDue(p: PendingConversation, now: number): boolean {
+    const at = Date.parse(p.retry_at);
+    return !(at > now) || at > now + (p.exhausted ? EXHAUSTED_RETRY_MS : BACKOFF_MAX_MS);
+}
+
+let lastAttentionNoticeAt = 0;
+
+/**
+ * Operator recovery + reporting for recorded conversations. Creating REQUEUE_FILE re-arms every
+ * entry (attempts reset) for an immediate retry; it is deleted FIRST so a file that cannot be
+ * removed cannot cause an unbounded retry loop. Exhausted entries are reported (not hidden).
+ */
+async function serviceRecoveryList(): Promise<void> {
+    if (fs.existsSync(REQUEUE_FILE)) {
+        let removed = false;
+        try { fs.unlinkSync(REQUEUE_FILE); removed = true; } catch (err) {
+            console.warn('[Outlook] Could not remove outlook_sync/requeue_pending; ignoring the request until it can be removed:', err);
+        }
+        const state = loadState();
+        if (removed && state.pending_conversations) {
+            const now = new Date().toISOString();
+            const rearmed = Object.fromEntries(Object.entries(state.pending_conversations).map(([id, p]) => [id, { ...p, attempts: 0, exhausted: undefined, retry_at: now }]));
+            saveState({ ...state, pending_conversations: rearmed });
+            console.log(`[Outlook] Re-armed ${Object.keys(rearmed).length} recorded conversation(s) for retry.`);
+        }
+    }
+    const entries = Object.values(loadState().pending_conversations ?? {});
+    const exhausted = entries.filter((p) => p.exhausted).length;
+    if (exhausted > 0 && Date.now() - lastAttentionNoticeAt >= ATTENTION_NOTICE_EVERY_MS) {
+        lastAttentionNoticeAt = Date.now();
+        console.warn(`[Outlook] ${exhausted} conversation(s) could not be mirrored after repeated attempts and are retried daily. To retry now, create the file outlook_sync/requeue_pending.`);
+        try {
+            await serviceLogger.log({
+                type: 'progress',
+                service: 'outlook',
+                runId: 'outlook_pending_attention',
+                level: 'warn',
+                message: `${exhausted} Outlook conversation(s) could not be mirrored and need attention; they are retried daily. Create outlook_sync/requeue_pending to retry now.`,
+                details: { exhausted, recorded: entries.length },
+            });
+        } catch { /* best-effort: the console warning already records it */ }
+    }
+}
+
 async function retryPendingConversations(): Promise<void> {
+    await serviceRecoveryList();
     const now = Date.now();
     const ids = Object.entries(loadState().pending_conversations ?? {})
-        .filter(([, p]) => {
-            const at = Date.parse(p.retry_at);
-            // Due once passed, or when implausibly far ahead (a clock that was ahead when it was written).
-            return !(at > now) || at > now + BACKOFF_MAX_MS;
-        })
+        .filter(([, p]) => isRetryDue(p, now))
         .map(([id]) => id)
         .slice(0, PENDING_RETRIES_PER_CYCLE);
     if (ids.length === 0) return;
@@ -1171,7 +1237,12 @@ async function backfillMissingRecentConversations(lookbackDays: number): Promise
         seen.add(cid);
         if (msg.isDraft) continue;
         if (msg.parentFolderId && excluded.has(msg.parentFolderId)) continue;
-        if (!fs.existsSync(emailMarkdownPath(cid))) missing.push(cid);
+        if (!fs.existsSync(emailMarkdownPath(cid))) {
+            // A recorded conversation is retried on ITS schedule (backoff, then daily), not every 15 min here.
+            const recorded = state.pending_conversations?.[cid];
+            if (recorded && !isRetryDue(recorded, Date.now())) continue;
+            missing.push(cid);
+        }
     }
 
     const synced: SyncedThread[] = [];
