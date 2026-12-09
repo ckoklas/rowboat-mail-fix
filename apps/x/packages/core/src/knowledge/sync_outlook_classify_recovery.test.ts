@@ -132,4 +132,17 @@ describe('Outlook: classification resumes after a provider pause, without a rest
     expect(generateMock.mock.calls.length).toBeLessThanOrEqual(calls + 1); // not retried every tick
     expect(hasFrontmatter('c1')).toBe(false);
   });
+
+  it('REVIEW P2-1: a thread whose own failure keeps arming a provider-wide pause is retried a bounded number of times, not forever', async () => {
+    generateMock.mockResolvedValue({ object: verdict, usage: undefined });
+    await tick(); // c0 healthy
+    generateMock.mockReset().mockRejectedValue(new Error('Failed [status 429 — {"error":{"message":"request too large for tokens per minute"}}]'));
+    mailbox.push({ id: 'm9', conv: 'c9' }); // its own id: the sweep's skip set is module-level state
+    delta = [mailbox[1]];
+    await tick();
+    delta = [];
+    for (let i = 0; i < 40; i++) { advance(20 * 60_000); await tick(); } // 40 pause expiries
+    expect(generateMock.mock.calls.length).toBeLessThanOrEqual(4); // 1 at arrival + at most 3 sweep retries
+    expect(hasFrontmatter('c9')).toBe(false);
+  });
 });
