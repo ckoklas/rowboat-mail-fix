@@ -11,6 +11,7 @@ const IN_DONE = process.env.ROLLBACK_IN_DONE as string;
 const IN_PENDING = process.env.ROLLBACK_IN_PENDING as string;
 const IN_COOLDOWN = process.env.ROLLBACK_IN_COOLDOWN as string;
 const IN_BLOCKED = process.env.ROLLBACK_IN_BLOCKED as string;
+const IN_RECOVERED = process.env.ROLLBACK_IN_RECOVERED as string;
 const WORKDIR = fs.mkdtempSync(path.join(os.tmpdir(), 'x-rollback-consume-'));
 process.env.ROWBOAT_WORKDIR = WORKDIR;
 
@@ -114,7 +115,7 @@ describe('rollback: the ORIGINAL build opens state written by the corrected buil
 // Backward-READABLE is not the same as operationally CORRECT. Each case states what the
 // original build actually does with state the corrected build left behind.
 describe('rollback matrix: what the ORIGINAL build does with each corrected-build state', () => {
-  it('pending conversation OLDER than 2 days: readable and cursor continues, but the old build never retries it (needs targeted recovery)', async () => {
+  it('pending conversation OLDER than 2 days: readable and cursor continues, but the old build never retries it on its own; a mailbox-side nudge recovers it', async () => {
     await boot(IN_PENDING);
     mailboxMsgs = [...['conv-A', 'conv-B', 'conv-C'].map((c) => oneMsg(c)), oneMsg('conv-P', new Date(Date.now() - 10 * 86_400_000).toISOString())]; // exists on the server, older than the old build's 2-day recent backfill
     const before = readJson('outlook_sync/sync_state.json');
@@ -125,12 +126,16 @@ describe('rollback matrix: what the ORIGINAL build does with each corrected-buil
     expect(fs.existsSync(path.join(WORKDIR, 'gmail_sync', 'conv-P.md'))).toBe(false); // NOT recovered by the old build
     expect(readJson('outlook_sync/sync_state.json').pending_conversations['conv-P']).toBeDefined(); // carried, inert
 
-    // Targeted recovery (documented): drop ONLY the cursor so the old build performs its own bounded full sync.
-    const st = readJson('outlook_sync/sync_state.json'); delete st.deltaLink;
-    fs.writeFileSync(path.join(WORKDIR, 'outlook_sync', 'sync_state.json'), JSON.stringify(st));
+    // Targeted recovery for the ORIGINAL build alone (docs F, procedure B): nudge the conversation from the
+    // mailbox side (e.g. flag/unflag it) so it re-enters the delta. No cursor deletion, no other file touched.
+    const cursor = readJson('outlook_sync/sync_state.json').deltaLink;
+    const others = ['conv-A', 'conv-B', 'conv-C'].map((c) => fs.readFileSync(path.join(WORKDIR, 'gmail_sync', `${c}.md`), 'utf-8'));
+    deltaRound = [{ id: 'm-conv-P', conversationId: 'conv-P', isDraft: false }];
     await performSync();
-    expect(fullListCalls).toBeGreaterThan(0);
-    expect(fs.existsSync(path.join(WORKDIR, 'gmail_sync', 'conv-P.md'))).toBe(true); // recovered, no other file touched
+    expect(fs.existsSync(path.join(WORKDIR, 'gmail_sync', 'conv-P.md'))).toBe(true); // recovered, whatever its age
+    expect(readJson('outlook_sync/sync_state.json').deltaLink).toBe(cursor); // cursor untouched
+    expect(['conv-A', 'conv-B', 'conv-C'].map((c) => fs.readFileSync(path.join(WORKDIR, 'gmail_sync', `${c}.md`), 'utf-8'))).toEqual(others);
+    expect(fullListCalls).toBe(0); // and no full sync was needed
   });
 
   it('pending conversation from the LAST 2 DAYS: the old build\'s own recent-mail backfill re-mirrors it, no intervention needed', async () => {
@@ -138,6 +143,21 @@ describe('rollback matrix: what the ORIGINAL build does with each corrected-buil
     mailboxMsgs = [...['conv-A', 'conv-B', 'conv-C'].map((c) => oneMsg(c)), oneMsg('conv-P', new Date().toISOString())];
     await performSync();
     expect(fs.existsSync(path.join(WORKDIR, 'gmail_sync', 'conv-P.md'))).toBe(true);
+  });
+
+  it('after the corrected build drained the recorded conversations (procedure A), the ORIGINAL build reads the result and requeues nothing already processed', async () => {
+    await boot(IN_RECOVERED);
+    const st = readJson('outlook_sync/sync_state.json');
+    expect(st.pending_conversations).toBeUndefined();
+    expect(fs.existsSync(path.join(WORKDIR, 'gmail_sync', 'conv-P.md'))).toBe(true);
+    mailboxMsgs = ['conv-A', 'conv-B', 'conv-C', 'conv-P'].map((c) => oneMsg(c));
+    await performSync();
+    expect(requested.some((u) => u === TERMINAL)).toBe(true); // incremental, from the preserved cursor
+    expect(fullListCalls).toBe(0);
+    await processAllSources();
+    // Only the recovered conversation is NEW to the graph (legitimately); the three processed emails are not requeued.
+    expect(runMock).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(runMock.mock.calls[0][0])).toContain('conv-P');
   });
 
   it('cooldown recorded + processed mail: state is intact, but the old build ignores the pause (keep ingestion paused)', async () => {

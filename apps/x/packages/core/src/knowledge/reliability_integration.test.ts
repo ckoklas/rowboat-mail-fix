@@ -317,3 +317,38 @@ describe('Scenario G (producer) — further state transitions for the rollback m
     dump('ROLLBACK_OUT_BLOCKED');
   });
 });
+
+describe('Scenario G (producer) — targeted recovery by rolling FORWARD briefly (P1-03)', () => {
+  it('requeue_pending drains recorded conversations of ANY age without touching the cursor or other mirrors (ROLLBACK_OUT_RECOVERED)', async () => {
+    await m.performSync(); // initialize
+    await m.processAllSources(); // the three initial emails are legitimately processed
+    const { GraphError } = await import('./outlook-client-factory.js');
+    mailbox.push({ id: 'mp', conv: 'conv-P', body: 'older conversation that failed to mirror' });
+    deltaChanges = [mailbox[mailbox.length - 1]];
+    routeOverride = (url) => {
+      if (decodeURIComponent(url).includes("conversationId eq 'conv-P'")) throw new GraphError('Graph request failed (503)', 503);
+      return undefined;
+    };
+    await m.performSync();
+    deltaChanges = [];
+    expect(outlookState().pending_conversations['conv-P']).toBeDefined();
+    expect(fs.existsSync(MIRROR('conv-P'))).toBe(false);
+
+    // The corrected build is rolled forward (briefly) against the same work dir, the problem is gone,
+    // and the operator creates the requeue file.
+    routeOverride = null;
+    const cursorBefore = outlookState().deltaLink;
+    const others = ['conv-A', 'conv-B', 'conv-C'].map((c) => sha(MIRROR(c)));
+    fs.writeFileSync(path.join(WORKDIR, 'outlook_sync', 'requeue_pending'), '');
+    advance(MIN);
+    await m.performSync();
+
+    expect(fs.existsSync(MIRROR('conv-P'))).toBe(true); // recovered
+    expect(fs.existsSync(path.join(WORKDIR, 'outlook_sync', 'requeue_pending'))).toBe(false);
+    expect(outlookState().pending_conversations).toBeUndefined(); // list drained
+    expect(outlookState().deltaLink).toBe(cursorBefore); // the cursor was never touched
+    expect(['conv-A', 'conv-B', 'conv-C'].map((c) => sha(MIRROR(c)))).toEqual(others); // nothing else rewritten
+    dump('ROLLBACK_OUT_RECOVERED');
+  });
+});
+
