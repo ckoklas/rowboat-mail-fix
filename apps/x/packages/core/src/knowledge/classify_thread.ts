@@ -142,6 +142,12 @@ export interface Classification {
     knowledge?: 'extract' | 'skip';
     summary?: string;
     draftResponse?: string;
+    /**
+     * Set when NO model call was made, or the call armed a pause, because the provider is paused
+     * (quota, throttling, auth, ...). This is a TEMPORARY deferral, not a classification failure:
+     * callers must leave the thread eligible and try again after this epoch-ms time.
+     */
+    deferredUntilMs?: number;
 }
 
 // The category enum is built per call from the label registry, so labels the
@@ -403,16 +409,35 @@ export async function classifyThread(
         }
         return out;
     } catch (err) {
-        if (!(err instanceof BackgroundAiCooldownError)) {
+        // A pause (already active, or armed by THIS failure) is a temporary deferral the sweeps must
+        // not treat as a persistent classification failure.
+        let deferredUntilMs: number | undefined;
+        if (err instanceof BackgroundAiCooldownError) {
+            deferredUntilMs = err.untilMs;
+        } else {
             console.warn(`[Email classifier] LLM call failed for thread ${snapshot.threadId}:`, err);
             try {
                 const decision = recordBackgroundFailure(err, { model: await getKgModel(), scope: CLASSIFIER_SCOPE, failuresInRun: classifierFailuresInRow });
                 classifierFailuresInRow = decision.action === 'stop' ? 0 : classifierFailuresInRow + 1;
+                if (decision.action === 'stop' && decision.untilMs !== undefined) deferredUntilMs = decision.untilMs;
             } catch { /* recording is best-effort; the fail-open result below is unchanged */ }
         }
         // Fail open on importance so real mail is never hidden, but leave
         // category/knowledge absent — callers must not stamp a verdict that
         // was never made (the sync sweep retries these threads later).
-        return { importance: 'important' };
+        return { importance: 'important', ...(deferredUntilMs !== undefined ? { deferredUntilMs } : {}) };
+    }
+}
+
+/**
+ * Until when the classifier is paused (epoch ms), or null. Cheap and local (no model call): the
+ * sweeps use it to avoid fetching or re-classifying anything while a provider pause is active.
+ */
+export async function classifierPausedUntil(): Promise<number | null> {
+    try {
+        const kg = await getKgModel();
+        return activeCooldown([providerKey(kg), configKey(kg, CLASSIFIER_SCOPE)])?.untilMs ?? null;
+    } catch {
+        return null; // not configured: the normal path reports it
     }
 }
