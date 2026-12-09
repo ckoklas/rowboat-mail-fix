@@ -10,7 +10,10 @@ process.env.ROWBOAT_WORKDIR = fs.mkdtempSync(path.join(os.tmpdir(), 'x-outlook-m
 const { classifyThread } = vi.hoisted(() => ({
   classifyThread: vi.fn(async () => ({ importance: 'important', category: 'correspondence', knowledge: 'extract' })),
 }));
-vi.mock('./classify_thread.js', () => ({ classifyThread }));
+vi.mock('./classify_thread.js', () => ({
+  // sync_outlook's sweeps also import these; a factory mock that lacks them makes the sweep throw (and be swallowed).
+  classifierPausedUntil: async () => null,
+  shouldStopRetryingDeferred: () => false, classifyThread }));
 vi.mock('../di/container.js', () => ({ default: { resolve: vi.fn() } }));
 vi.mock('../services/service_logger.js', () => ({
   serviceLogger: {

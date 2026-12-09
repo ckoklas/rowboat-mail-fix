@@ -14,7 +14,10 @@ const { runMock, classifyMock, modelMock } = vi.hoisted(() => ({
   classifyMock: vi.fn(async () => ({ importance: 'important', category: 'correspondence', knowledge: 'extract' })),
   modelMock: vi.fn(async () => ({ provider: 'codex', model: 'gpt-5.6-luna' })),
 }));
-vi.mock('./classify_thread.js', () => ({ classifyThread: classifyMock }));
+vi.mock('./classify_thread.js', () => ({
+  // sync_outlook's sweeps also import these; a factory mock that lacks them makes the sweep throw (and be swallowed).
+  classifierPausedUntil: async () => null,
+  shouldStopRetryingDeferred: () => false, classifyThread: classifyMock }));
 vi.mock('../runtime/assembly/headless-app.js', () => ({ runWhenPossible: runMock, toolInputPaths: () => new Set<string>() }));
 vi.mock('../models/defaults.js', async (orig) => ({ ...(await orig<typeof import('../models/defaults.js')>()), getKgModel: modelMock }));
 vi.mock('../di/container.js', () => ({ default: { resolve: vi.fn() } }));

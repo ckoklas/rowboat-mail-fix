@@ -12,12 +12,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const WORKDIR = fs.mkdtempSync(path.join(os.tmpdir(), 'x-reliability-it-'));
 process.env.ROWBOAT_WORKDIR = WORKDIR;
 
-const { runMock, modelMock, classifyMock } = vi.hoisted(() => ({
+const { runMock, modelMock, classifyMock, pausedMock } = vi.hoisted(() => ({
+  pausedMock: vi.fn(async () => null),
   runMock: vi.fn(),
   modelMock: vi.fn(async () => ({ provider: 'codex', model: 'gpt-5.6-luna' })),
   classifyMock: vi.fn(async () => ({ importance: 'important', category: 'correspondence', knowledge: 'extract' })),
 }));
-vi.mock('./classify_thread.js', () => ({ classifyThread: classifyMock }));
+vi.mock('./classify_thread.js', () => ({
+  // sync_outlook's sweeps also import these; a factory mock that lacks them makes the sweep throw (and be swallowed).
+  classifierPausedUntil: pausedMock,
+  shouldStopRetryingDeferred: () => false, classifyThread: classifyMock }));
 vi.mock('../runtime/assembly/headless-app.js', () => ({ runWhenPossible: runMock, toolInputPaths: () => new Set<string>() }));
 vi.mock('../models/defaults.js', async (orig) => ({ ...(await orig<typeof import('../models/defaults.js')>()), getKgModel: modelMock }));
 vi.mock('../di/container.js', () => ({ default: { resolve: vi.fn() } }));
@@ -120,6 +124,7 @@ describe('Scenario A — normal mailbox', () => {
   it('initializes, extracts each email once, and then idles through replays and unchanged cycles', async () => {
     await m.performSync(); // paged delta init + bounded backfill + classification
     expect(outlookState().deltaLink).toBe(TERMINAL);
+    expect(pausedMock).toHaveBeenCalled(); // the classification sweep actually ran (a partial mock would kill it silently)
     expect(outlookState().delta_init).toBeUndefined();
 
     await m.processAllSources();
@@ -334,6 +339,11 @@ describe('Scenario G (producer) — targeted recovery by rolling FORWARD briefly
     expect(outlookState().pending_conversations['conv-P']).toBeDefined();
     expect(fs.existsSync(MIRROR('conv-P'))).toBe(false);
 
+    // Spend the fast retries so the entry is genuinely EXHAUSTED (a plain 1-minute backoff would be due anyway,
+    // and the test could not tell a working requeue from a broken one).
+    for (let i = 0; i < 8; i++) { advance(16 * MIN); await m.performSync(); }
+    expect(outlookState().pending_conversations['conv-P'].exhausted).toBe(true);
+
     // The corrected build is rolled forward (briefly) against the same work dir, the problem is gone,
     // and the operator creates the requeue file.
     routeOverride = null;
@@ -343,7 +353,7 @@ describe('Scenario G (producer) — targeted recovery by rolling FORWARD briefly
     advance(MIN);
     await m.performSync();
 
-    expect(fs.existsSync(MIRROR('conv-P'))).toBe(true); // recovered
+    expect(fs.existsSync(MIRROR('conv-P'))).toBe(true); // recovered (an exhausted entry is not due for a day: only the requeue can explain this)
     expect(fs.existsSync(path.join(WORKDIR, 'outlook_sync', 'requeue_pending'))).toBe(false);
     expect(outlookState().pending_conversations).toBeUndefined(); // list drained
     expect(outlookState().deltaLink).toBe(cursorBefore); // the cursor was never touched
