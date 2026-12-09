@@ -8,7 +8,7 @@ import { outlookCooldownInfo, outlookQuotaTight, outlookRateLimitCooldownMs } fr
 import { serviceLogger, type ServiceRunContext } from '../services/service_logger.js';
 import { limitEventItems } from './limit_event_items.js';
 import { formatTimestampForModel } from '@x/shared/dist/time.js';
-import { classifyThread } from './classify_thread.js';
+import { classifyThread, classifierPausedUntil } from './classify_thread.js';
 import {
     SYNC_DIR,
     CACHE_DIR,
@@ -1463,6 +1463,10 @@ async function sweepUnclassifiedSnapshots(llmBudget: number = 15): Promise<void>
     const userEmail = await getAccountEmail();
     let classified = 0;
     let stamped = 0;
+    let deferred = 0;
+    // While the provider is paused nothing is classified, and nothing is added to sweepSkip: a pause
+    // is temporary, so these threads stay eligible and are picked up on the first sweep after it ends.
+    let pausedUntil = await classifierPausedUntil();
     for (const name of names) {
         if (classified >= llmBudget) break;
         if (!name.endsWith('.json')) continue;
@@ -1478,9 +1482,11 @@ async function sweepUnclassifiedSnapshots(llmBudget: number = 15): Promise<void>
         }
         if (!entry.snapshot.importance || entry.snapshot.category) continue;
 
+        if (pausedUntil) { deferred += 1; continue; }
         classified += 1;
         try {
             const classification = await classifyThread(entry.snapshot, userEmail, { skipDraft: true });
+            if (classification.deferredUntilMs) { pausedUntil = classification.deferredUntilMs; continue; }
             if (!classification.category || !classification.knowledge) {
                 sweepSkip.add(threadId);
                 continue;
@@ -1496,6 +1502,9 @@ async function sweepUnclassifiedSnapshots(llmBudget: number = 15): Promise<void>
     }
     if (classified > 0 || stamped > 0) {
         console.log(`[Outlook] classification sweep: ${classified} classified, ${stamped} stamped from cache`);
+    }
+    if (deferred > 0) {
+        console.log(`[Outlook] classification sweep: ${deferred} thread(s) deferred until the AI provider pause ends (${new Date(pausedUntil ?? 0).toISOString()})`);
     }
 }
 

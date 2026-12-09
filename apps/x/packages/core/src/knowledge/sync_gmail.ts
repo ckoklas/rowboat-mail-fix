@@ -9,7 +9,7 @@ import { gmailCooldownInfo, gmailQuotaTight, gmailRateLimitCooldownMs } from './
 import { serviceLogger, type ServiceRunContext } from '../services/service_logger.js';
 import { limitEventItems } from './limit_event_items.js';
 import { formatTimestampForModel } from '@x/shared/dist/time.js';
-import { classifyThread, getUserEmail } from './classify_thread.js';
+import { classifyThread, classifierPausedUntil, getUserEmail } from './classify_thread.js';
 import {
     SYNC_DIR,
     CACHE_DIR,
@@ -1266,7 +1266,7 @@ const sweepSkip = new Set<string>();
  * this sweep those emails would silently never produce knowledge notes.
  * LLM work is bounded per tick; cache-backed stamps are free and unbounded.
  */
-async function sweepUnclassifiedMarkdown(auth: OAuth2Client, llmBudget: number = 15): Promise<void> {
+export async function sweepUnclassifiedMarkdown(auth: OAuth2Client, llmBudget: number = 15): Promise<void> {
     if (!fs.existsSync(SYNC_DIR)) return;
     let names: string[];
     try {
@@ -1277,6 +1277,10 @@ async function sweepUnclassifiedMarkdown(auth: OAuth2Client, llmBudget: number =
     const gmailClient = GoogleClientFactory.gmailClient(auth);
     let classified = 0;
     let stamped = 0;
+    // While the provider is paused nothing is fetched or classified, and nothing is added to
+    // sweepSkip: a pause is temporary, so these threads stay eligible and are picked up on the first
+    // sweep after it ends (no restart needed). Cache-backed stamps below are free and still run.
+    let pausedUntil = await classifierPausedUntil();
     for (const name of names) {
         if (!name.endsWith('.md')) continue;
         const threadId = name.slice(0, -3);
@@ -1298,6 +1302,7 @@ async function sweepUnclassifiedMarkdown(auth: OAuth2Client, llmBudget: number =
             continue;
         }
 
+        if (pausedUntil) continue;
         if (classified >= llmBudget) continue;
         classified += 1;
         try {
@@ -1305,7 +1310,11 @@ async function sweepUnclassifiedMarkdown(auth: OAuth2Client, llmBudget: number =
             if (cached) {
                 // In the inbox — reuse the full path (classify, cache, stamp).
                 await buildAndCacheSnapshot(threadId, res.data, gmailClient, auth);
-                if (!readCachedSnapshot(threadId)?.snapshot.category) sweepSkip.add(threadId);
+                if (!readCachedSnapshot(threadId)?.snapshot.category) {
+                    // No verdict: a pause armed by this very call is a deferral, anything else a failure.
+                    pausedUntil = await classifierPausedUntil();
+                    if (!pausedUntil) sweepSkip.add(threadId);
+                }
             } else {
                 // Not in the inbox cache (archived/pruned). Classify and stamp
                 // only — writing the cache would resurrect the thread in the
@@ -1321,7 +1330,8 @@ async function sweepUnclassifiedMarkdown(auth: OAuth2Client, llmBudget: number =
                 if (classification.category) snapshot.category = classification.category;
                 if (classification.knowledge) snapshot.knowledge = classification.knowledge;
                 stampClassificationFrontmatter(threadId, snapshot);
-                if (!classification.category) sweepSkip.add(threadId);
+                if (classification.deferredUntilMs) pausedUntil = classification.deferredUntilMs;
+                else if (!classification.category) sweepSkip.add(threadId);
             }
         } catch (err) {
             console.warn(`[Gmail] classification sweep failed for ${threadId}:`, err);
@@ -1335,14 +1345,14 @@ async function sweepUnclassifiedMarkdown(auth: OAuth2Client, llmBudget: number =
     // re-stamp markdown that carries legacy labels: frontmatter — rewriting
     // those files would make the graph builder reprocess emails it already
     // extracted (mtime+hash change detection).
-    if (classified < llmBudget && fs.existsSync(CACHE_DIR)) {
+    if (!pausedUntil && classified < llmBudget && fs.existsSync(CACHE_DIR)) {
         let cacheNames: string[] = [];
         try {
             cacheNames = fs.readdirSync(CACHE_DIR);
         } catch { /* ignore */ }
         const userEmail = await getUserEmail(auth);
         for (const name of cacheNames) {
-            if (classified >= llmBudget) break;
+            if (classified >= llmBudget || pausedUntil) break;
             if (!name.endsWith('.json')) continue;
             const threadId = decodeURIComponent(name.replace(/\.json$/, ''));
             if (sweepSkip.has(threadId)) continue;
@@ -1351,6 +1361,7 @@ async function sweepUnclassifiedMarkdown(auth: OAuth2Client, llmBudget: number =
             classified += 1;
             try {
                 const classification = await classifyThread(entry.snapshot, userEmail, { skipDraft: true });
+                if (classification.deferredUntilMs) { pausedUntil = classification.deferredUntilMs; continue; }
                 if (!classification.category || !classification.knowledge) {
                     sweepSkip.add(threadId);
                     continue;
