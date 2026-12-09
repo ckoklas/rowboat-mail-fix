@@ -8,14 +8,17 @@ tooling.
 | Branch | Commit | Prod files | New prod files | Prod lines | Code-only | Test files / lines |
 |---|---|---:|---:|---:|---:|---:|
 | `fix/email-mirror` | `fix(knowledge): preserve unchanged Gmail and Outlook email mirrors` | 4 | 1 | +51 / −12 | 26 | 3 / +289 |
-| `fix/outlook-delta` | `fix(outlook): make delta initialization resumable and reliable` | 1 | 0 | +441 / −33 | 318 | 2 / +670 |
-| `fix/ai-retry` | `fix(ai): bound background retries and respect provider cooldowns` | 9 | 2 | +720 / −11 | 516 | 8 / +938 |
-| `deployment/stable` (all) | the three + integration commits | 13 | 3 | +1212 / −56 | ~860 | 14 / +2219 |
+| `fix/outlook-delta` | `fix(outlook): make delta initialization resumable and reliable` | 1 | 0 | +445 / −34 | 319 | 2 / +690 |
+| `fix/ai-retry` | `fix(ai): bound background retries and respect provider cooldowns` | 13 | 2 | +795 / −15 | 569 | 8 / +1010 |
+| `deployment/stable` (all) | the three + integration commits | 17 | 3 | +1291 / −61 | ~914 | 14 / +2311 |
 
-Previous candidate: +1009 / −50. The increase (+203 production lines) is entirely
-new required behavior, not rework: cooldown in-memory fallback and persistence
-reporting, the background-runner gate and event-routing gate, and Outlook's
-per-cycle budget, hard-limit blocked state and degraded refresh.
+History of the production footprint: first candidate +1009 / −50; after the
+second review and the hardening round +1291 / −61. The growth (+282 lines) is
+new required behavior and review fixes, not rework: cooldown in-memory
+fallback and persistence reporting; the background-runner gate with its
+opt-out; quiet-deferral handling in four runners and curation; event-routing
+gate; Outlook per-cycle budget, hard-limit blocked state, degraded refresh.
+Roughly 60% of the added lines are in `fix/ai-retry`.
 
 No new dependencies, no lockfile or `package.json` change, nothing under
 `apps/harbor`, authentication, MCP, Spaces, Huddles or mobile, no SQL, no change
@@ -81,7 +84,9 @@ Method: read every added construct; for each ask (a) which failure it prevents,
 (b) whether an upstream abstraction already does it, (c) what is lost if
 removed. Reductions were made only where nothing was lost.
 
-**Done:** one shared 1–15 minute backoff ladder in `sync_outlook.ts` (was two
+**Done:** the gate and success bookkeeping were narrowed to the provider-wide
+key after review (a request-shape pause from one use case no longer stops
+others); one shared 1–15 minute backoff ladder in `sync_outlook.ts` (was two
 copies with duplicated constants); the headless-runner observer split into two
 small functions; `ConversationTransientError`/`DeltaCursorError` kept as the
 only two new error types.

@@ -98,23 +98,34 @@ lines (expect 0), mirror rewrites (expect only new mail), size of
 `outlook_sync/sync_state.json` (`pending_conversations` ≤200, normally absent).
 
 ## 10. Rollback
-**Image rollback is sufficient and safe** (verified in scenario G with the
-unmodified base): stop `<core-container>`, recreate it from the retained
-`<core-image>` with the same configuration. Persistent state needs no
-conversion — the older build ignores `delta_init`, `pending_conversations` and
-`knowledge_graph_backoff.json` and keeps them intact.
-- **Keep ingestion paused when rolling back.** The old build still has the
-  original defects (it ignores `delta_init`, re-initializes through
-  `$deltatoken=latest`, repeats full syncs, rewrites mirrors).
-- If initialization had **completed**, the old build continues incrementally
-  from the persisted cursor. If it had not, the old build starts its own
-  (defective) full sync again.
-- Do **not** restore backed-up state over live state unless a file is
-  corrupt: restoring `knowledge_graph_state.json` forgets legitimately
-  processed files and causes them to be re-extracted; restoring `outlook_sync/`
-  discards the cursor. If you must, restore one file and record the loss.
-- The graph state stores absolute file paths; keep the work directory mounted
-  at the same path.
+
+**Image rollback restores the original code and leaves all data readable, but
+"readable" is not "operationally correct" for every state.** Tested on isolated
+copies with the **unmodified base** (`scenarios/rollback_consume.test.ts`):
+
+| State the corrected build left | What the original build does | Action needed |
+|---|---|---|
+| New optional fields in `outlook_sync/sync_state.json` (`delta_init`, `pending_conversations`, `blocked`) | ignored, carried along untouched | none |
+| `knowledge_graph_backoff.json` | ignored | none — but see the cooldown row |
+| Initialization **in progress** (checkpoint, no usable cursor) | re-initializes with its own defective `$deltatoken=latest` flow, then repeated full syncs | keep ingestion paused; the corrected build must be redeployed to finish |
+| Initialization **completed** (usable cursor) | continues incrementally from the persisted cursor; already-processed mirrors are not requeued | none |
+| `pending_conversations` entry, conversation **from the last 2 days** | the old build's own recent-mail backfill re-mirrors it | none |
+| `pending_conversations` entry **older than 2 days** | cursor continues, but the old build never retries it: that change is not mirrored until the conversation next changes | targeted recovery: remove **only** `deltaLink` from `outlook_sync/sync_state.json` so the old build does its own bounded full sync (newest N messages); no other file is touched |
+| Provider cooldown recorded (`knowledge_graph_backoff.json`) | does **not** honor it: it resumes the original retry storm against a throttled provider | keep automatic knowledge ingestion **paused** after rollback |
+| `blocked` inbox state | ignored; the old build runs its own (broken) initialization each cycle | keep ingestion paused |
+| New email already processed into notes | graph state and notes are untouched and readable | none — this information is legitimately retained |
+
+Procedure: stop `<core-container>`, recreate it from the retained `<core-image>`
+with the same configuration and volumes. **Keep ingestion paused when rolling
+back.**
+
+Do **not** restore the whole work directory from backup: that would discard
+legitimately created information (processed graph state, new notes, newer
+mirrors) and make processed files re-extract. If one file is corrupt, restore
+that file alone and record exactly what is lost (`knowledge_graph_state.json`:
+files processed since the backup are re-extracted; `outlook_sync/`: the cursor
+is lost and the next initialization starts over). The graph state stores
+absolute file paths, so keep the work directory mounted at the same path.
 
 ## 11. Owner-authorized diagnostics (not performed)
 These need live access and were deliberately not done:
