@@ -2,6 +2,7 @@ import type { LiveNote, LiveNoteTriggerType } from '@x/shared/dist/live-note.js'
 import { fetchLiveNote, patchLiveNote, readNoteBody } from './fileops.js';
 import { getLiveNoteAgentModel } from '../../models/defaults.js';
 import { startHeadlessAgent, startWhenPossible } from '../../runtime/assembly/headless-app.js';
+import { BackgroundAiCooldownError } from '../background_ai_backoff.js';
 import { buildTriggerBlock } from '../../runtime/assembly/build-trigger-block.js';
 import { liveNoteBus } from './bus.js';
 import { PrefixLogger } from '@x/shared/dist/prefix-logger.js';
@@ -123,7 +124,9 @@ export async function runLiveNoteAgent(
         // here would deadlock the turn. Only autonomous triggers
         // (cron/window/event) defer.
         const start = trigger === 'manual' ? startHeadlessAgent : startWhenPossible;
-        const handle = await start({
+        let handle: Awaited<ReturnType<typeof start>>;
+        try {
+            handle = await start({
             agentId: 'live-note-agent',
             message: buildMessage(filePath, live, trigger, context),
             useCase: 'live_note_agent',
@@ -133,6 +136,14 @@ export async function runLiveNoteAgent(
             ...(effort ? { reasoningEffort: effort } : {}),
             throwOnError: true,
         });
+        } catch (err) {
+            // The AI provider is paused (quota/throttling): not a failed run, and nothing to report.
+            if (err instanceof BackgroundAiCooldownError) {
+                log.log(`${filePath} — skip: ${err.message}`);
+                return { filePath, runId: null, action: 'no_update', contentBefore: null, contentAfter: null, summary: null, error: 'AI provider paused' };
+            }
+            throw err;
+        }
         const agentRun = { id: handle.turnId };
 
         log.log(`${filePath} — start trigger=${trigger} runId=${agentRun.id}`);
