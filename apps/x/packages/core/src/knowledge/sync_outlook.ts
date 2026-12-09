@@ -578,6 +578,9 @@ async function processConversation(conversationId: string): Promise<SyncedThread
             // built-in retry) are run-wide: bail so the deltaLink is not
             // advanced and the whole batch retries next cycle.
             if (error.status === 401 || error.status === 429) throw error;
+            // 5xx/408 are transient: record for bounded retry (see
+            // processConversationTracked) rather than skip the change for good.
+            if (error.status >= 500 || error.status === 408) throw new ConversationTransientError(conversationId, error.status);
             // Any other Graph status is specific to this conversation. Skip it —
             // rethrowing would abort the run before the deltaLink advances, so
             // one persistently failing conversation would block sync forever.
@@ -651,10 +654,48 @@ async function processConversation(conversationId: string): Promise<SyncedThread
 
 // --- Sync state ---
 
+/**
+ * Resumable delta-cursor initialization (2026-12-09). Optional and additive:
+ * older builds ignore it (they treat a missing `deltaLink` as "full sync"), and
+ * a build that finds none simply starts initialization from scratch.
+ *   enumerating — walking inbox message delta pages; `next_link` is the opaque
+ *                 continuation to resume from.
+ *   backfill    — a terminal `delta_link` was captured (BEFORE the bounded
+ *                 backfill, so changes made during the backfill are replayed by
+ *                 the first incremental round); it becomes `deltaLink` only once
+ *                 the backfill completes.
+ */
+interface DeltaInitState {
+    phase: 'enumerating' | 'backfill';
+    next_link?: string;
+    delta_link?: string;
+    pages: number;
+    started_at: string;
+    failures?: number;
+    retry_after?: string;
+    /**
+     * The walk exceeded DELTA_MAX_PAGES: no incremental cursor can be built for this
+     * inbox. Until `until`, only the bounded recent-mail refresh runs (no repeated
+     * enumeration); then one fresh attempt is made. Operators: deleting this field
+     * retries immediately.
+     */
+    blocked?: { reason: 'inbox_too_large'; pages: number; since: string; until: string; last_refresh?: string };
+}
+
+interface PendingConversation {
+    attempts: number;
+    first_failed_at: string;
+    /** Not retried before this time (bounded exponential backoff). */
+    retry_at: string;
+}
+
 interface OutlookSyncState {
     deltaLink?: string;
     last_sync?: string;
     last_recent_backfill?: string;
+    delta_init?: DeltaInitState;
+    /** Conversations whose fetch failed transiently (5xx/408); retried, bounded. */
+    pending_conversations?: Record<string, PendingConversation>;
 }
 
 function loadState(): OutlookSyncState {
@@ -666,30 +707,320 @@ function loadState(): OutlookSyncState {
     return {};
 }
 
+// Atomic (write-then-rename): a crash mid-write must never leave a truncated
+// state file, which loadState would read as "fresh" and discard the cursor.
 function saveState(state: OutlookSyncState): void {
     if (!fs.existsSync(STATE_DIR)) fs.mkdirSync(STATE_DIR, { recursive: true });
-    fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+    const tmp = `${STATE_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+    fs.renameSync(tmp, STATE_FILE);
+}
+
+// --- Delta cursors ---
+//
+// Microsoft Graph message delta (docs checked 2026-12-09): it is per-folder;
+// the first request carries any options and returns pages linked by the opaque
+// `@odata.nextLink` until a page carries `@odata.deltaLink`, which is saved and
+// replayed unmodified next time. `$deltatoken=latest` is documented only for
+// Entra directory resources and OneDrive/SharePoint — NOT Outlook messages — so
+// Graph answers the old `?$deltatoken=latest` request with an ordinary first
+// page (`@odata.nextLink`, no `@odata.deltaLink`). A `$filter` on delta is
+// capped at 5,000 messages and would narrow ongoing sync, so the whole inbox
+// is walked with `$select=id` (metadata only, no bodies, no classification).
+
+const GRAPH_HOST = 'graph.microsoft.com';
+// Options on the initial delta request are encoded into every later nextLink/
+// deltaLink token (Graph docs), so the incremental rounds return ONLY these
+// fields: deltaSync needs `conversationId` and `isDraft`. A bare `$select=id`
+// would silently drop every change to an existing conversation (2026-12-09).
+const DELTA_INIT_PATH = '/me/mailFolders/inbox/messages/delta?$select=id,conversationId,isDraft';
+const DELTA_PAGE_HEADERS = { Prefer: 'odata.maxpagesize=100' };
+// Hard ceiling on one initialization (100 ids/page => ~1M messages). Per sync cycle at most
+// DELTA_PAGES_PER_CYCLE pages are walked; the checkpoint carries the rest to the next cycle.
+const DELTA_MAX_PAGES = 10_000;
+const DELTA_PAGES_PER_CYCLE = 200;
+const BLOCKED_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
+const DELTA_RESOLVE_MAX = 500;
+// One bounded exponential ladder (1 min .. 15 min) for initialization failures and
+// transient conversation retries alike.
+const BACKOFF_BASE_MS = 60_000;
+const BACKOFF_MAX_MS = 15 * 60_000;
+const backoffMs = (attempt: number): number => Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** (attempt - 1));
+// After this many consecutive failures a saved continuation is discarded and
+// enumeration restarts, in case the continuation itself is what is broken.
+const INIT_FAILURES_BEFORE_RESTART = 5;
+const PENDING_MAX_ENTRIES = 200;
+const PENDING_MAX_ATTEMPTS = 5;
+const PENDING_RETRIES_PER_CYCLE = 10;
+
+class DeltaCursorError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'DeltaCursorError';
+    }
+}
+
+/** A conversation fetch failed in a way worth retrying (5xx/408), not skipping. */
+class ConversationTransientError extends Error {
+    constructor(readonly conversationId: string, readonly status: number) {
+        super(`Graph conversation fetch failed transiently (${status})`);
+        this.name = 'ConversationTransientError';
+    }
 }
 
 /**
- * A fresh inbox delta link WITHOUT enumerating current state —
- * `$deltatoken=latest` yields a link representing "now".
+ * Cursor URLs come from Graph responses (or the persisted state file) and are
+ * passed straight to graphFetch, which attaches the bearer token to any
+ * https:// URL — so only the Graph host is acceptable.
  */
-async function fetchLatestDeltaLink(): Promise<string | undefined> {
+function isGraphCursorUrl(value: unknown): value is string {
+    if (typeof value !== 'string') return false;
     try {
-        const res = await OutlookClientFactory.graphFetch<GraphListResponse<GraphMessage>>(
-            '/me/mailFolders/inbox/messages/delta?$deltatoken=latest',
-        );
-        return res['@odata.deltaLink'];
-    } catch (err) {
-        console.warn('[Outlook] failed to obtain delta link:', err);
-        return undefined;
+        const url = new URL(value);
+        return url.protocol === 'https:' && url.hostname === GRAPH_HOST && url.pathname.startsWith('/v1.0/');
+    } catch {
+        return false;
     }
+}
+
+/**
+ * Walk one delta round: follow `@odata.nextLink` (empty pages included) until a
+ * page carries `@odata.deltaLink`. Links are used exactly as returned. Returns
+ * the terminal deltaLink, or undefined when the chain ended without one. Throws
+ * DeltaCursorError for a foreign/invalid URL, a repeated link, or the page cap;
+ * Graph errors propagate. Never logs a URL (they carry state tokens).
+ */
+async function walkDeltaPages(
+    startUrl: string,
+    handlers: {
+        onItems?: (items: GraphMessage[]) => void;
+        onNextLink?: (nextLink: string, pages: number) => void;
+    } = {},
+    maxPages: number = DELTA_MAX_PAGES,
+): Promise<{ deltaLink?: string; exhausted?: boolean }> {
+    const seen = new Set<string>();
+    let url = startUrl;
+    for (let pages = 1; pages <= maxPages; pages++) {
+        const page: GraphListResponse<GraphMessage> = await OutlookClientFactory.graphFetch<GraphListResponse<GraphMessage>>(
+            url,
+            { headers: DELTA_PAGE_HEADERS },
+        );
+        handlers.onItems?.(page.value ?? []);
+        const next = page['@odata.nextLink'];
+        if (next) {
+            if (!isGraphCursorUrl(next)) throw new DeltaCursorError('Graph returned an invalid continuation link');
+            const key = shortHash(next);
+            if (seen.has(key)) throw new DeltaCursorError('Graph returned a repeated continuation link');
+            seen.add(key);
+            handlers.onNextLink?.(next, pages);
+            url = next;
+            continue;
+        }
+        const delta = page['@odata.deltaLink'];
+        if (delta === undefined) return {};
+        if (!isGraphCursorUrl(delta)) throw new DeltaCursorError('Graph returned an invalid delta link');
+        return { deltaLink: delta };
+    }
+    // Page budget spent with more to walk (the last continuation was already checkpointed).
+    return { exhausted: true };
+}
+
+/**
+ * Capture a terminal inbox delta cursor, resuming from the persisted
+ * continuation when one exists. On success the cursor is stored as
+ * `delta_init.delta_link` (phase 'backfill'); it only becomes the usable
+ * `deltaLink` in promoteDeltaCursor, after the backfill completes.
+ */
+async function captureDeltaCursor(): Promise<boolean> {
+    const prior = loadState().delta_init;
+    const resumeFrom =
+        prior?.phase === 'enumerating' &&
+        isGraphCursorUrl(prior.next_link) &&
+        (prior.failures ?? 0) < INIT_FAILURES_BEFORE_RESTART
+            ? prior.next_link
+            : undefined;
+
+    const run = async (startUrl: string, pagesBefore: number, startedAt: string) => {
+        return walkDeltaPages(startUrl, {
+            onNextLink: (next, pages) => {
+                // Progress resets the failure budget: it counts failures WITHOUT progress,
+                // so a long walk on a flaky link keeps resuming instead of restarting.
+                saveState({
+                    ...loadState(),
+                    delta_init: { phase: 'enumerating', next_link: next, pages: pagesBefore + pages, started_at: startedAt },
+                });
+            },
+        }, Math.min(DELTA_PAGES_PER_CYCLE, DELTA_MAX_PAGES - pagesBefore));
+    };
+
+    let result: { deltaLink?: string; exhausted?: boolean };
+    const startedAt = resumeFrom ? prior!.started_at : new Date().toISOString();
+    const pagesBefore = resumeFrom ? prior!.pages : 0;
+    try {
+        result = await run(resumeFrom ?? DELTA_INIT_PATH, pagesBefore, startedAt);
+    } catch (error) {
+        // A resumed continuation that Graph no longer honors: start over once.
+        if (resumeFrom && error instanceof GraphError && [400, 404, 410].includes(error.status)) {
+            console.log('[Outlook] Saved delta continuation rejected — restarting delta initialization.');
+            result = await run(DELTA_INIT_PATH, 0, new Date().toISOString());
+        } else {
+            throw error;
+        }
+    }
+
+    if (result.exhausted) {
+        const state = loadState();
+        const pages = state.delta_init?.pages ?? pagesBefore;
+        if (pages >= DELTA_MAX_PAGES) {
+            // Not a failure to retry: this inbox cannot be walked within the ceiling.
+            const now = Date.now();
+            saveState({
+                ...state,
+                delta_init: { phase: 'enumerating', pages, started_at: state.delta_init?.started_at ?? new Date(now).toISOString(),
+                    blocked: { reason: 'inbox_too_large', pages, since: new Date(now).toISOString(), until: new Date(now + BLOCKED_RETRY_MS).toISOString() } },
+            });
+            console.warn(`[Outlook] Inbox is larger than the incremental-sync limit (${pages} pages walked). Falling back to a bounded recent-mail refresh; will retry in 7 days.`);
+        } else {
+            console.log(`[Outlook] Delta initialization in progress (${pages} pages so far); continuing next cycle.`);
+        }
+        return false;
+    }
+
+    if (!result.deltaLink) throw new DeltaCursorError('Delta enumeration ended without a terminal delta link');
+    const state = loadState();
+    saveState({
+        ...state,
+        delta_init: {
+            phase: 'backfill',
+            delta_link: result.deltaLink,
+            pages: state.delta_init?.pages ?? 0,
+            started_at: state.delta_init?.started_at ?? new Date().toISOString(),
+        },
+    });
+    return true;
+}
+
+/** Ensure a cursor exists or is captured before the backfill runs. */
+async function ensureDeltaCursor(): Promise<boolean> {
+    const state = loadState();
+    // An existing usable cursor is kept: it predates this backfill, so it
+    // replays at least everything a fresh one would (idempotently).
+    if (isGraphCursorUrl(state.deltaLink)) return true;
+    if (isGraphCursorUrl(state.delta_init?.delta_link)) return true; // captured earlier; backfill resumes
+    return captureDeltaCursor();
+}
+
+/**
+ * Make the captured cursor the usable one. Called only after the backfill
+ * completed; throws (so completion is not reported) when there is no cursor or
+ * it cannot be persisted.
+ */
+function promoteDeltaCursor(): void {
+    const state = loadState();
+    const captured = state.delta_init?.delta_link;
+    if (isGraphCursorUrl(captured)) {
+        saveState({ ...state, deltaLink: captured, delta_init: undefined, last_sync: new Date().toISOString() });
+        return;
+    }
+    if (isGraphCursorUrl(state.deltaLink)) {
+        saveState({ ...state, delta_init: undefined, last_sync: new Date().toISOString() });
+        return;
+    }
+    throw new DeltaCursorError('No delta cursor to persist after backfill');
+}
+
+/** Bounded exponential backoff for initialization failures (not 429/401: those have their own handling). */
+function noteInitFailure(error: unknown): void {
+    if (error instanceof GraphError && (error.status === 429 || error.status === 401)) return;
+    const state = loadState();
+    if (state.deltaLink) return; // not initializing
+    const failures = (state.delta_init?.failures ?? 0) + 1;
+    saveState({
+        ...state,
+        delta_init: {
+            phase: state.delta_init?.phase ?? 'enumerating',
+            next_link: state.delta_init?.next_link,
+            delta_link: state.delta_init?.delta_link,
+            blocked: state.delta_init?.blocked,
+            pages: state.delta_init?.pages ?? 0,
+            started_at: state.delta_init?.started_at ?? new Date().toISOString(),
+            failures,
+            retry_after: new Date(Date.now() + backoffMs(failures)).toISOString(),
+        },
+    });
+}
+
+function initBackoffRemainingMs(state: OutlookSyncState): number {
+    const until = Date.parse(state.delta_init?.retry_after ?? '');
+    // Clamped: a deadline written while the clock was ahead must not outlast the longest backoff.
+    return Number.isFinite(until) ? Math.min(BACKOFF_MAX_MS, Math.max(0, until - Date.now())) : 0;
+}
+
+// --- Conversations that failed transiently ---
+
+/**
+ * processConversation, but a transient failure (ConversationTransientError) is
+ * durably recorded for a bounded number of retries instead of aborting the
+ * run or being skipped — so the delta cursor can advance without silently
+ * losing the change. If the list is full the error propagates (run-wide
+ * failure, cursor not advanced) rather than dropping the record.
+ */
+async function processConversationTracked(conversationId: string): Promise<SyncedThread | null> {
+    try {
+        const result = await processConversation(conversationId);
+        const state = loadState();
+        if (state.pending_conversations?.[conversationId]) {
+            const rest = { ...state.pending_conversations };
+            delete rest[conversationId];
+            saveState({ ...state, pending_conversations: Object.keys(rest).length ? rest : undefined });
+        }
+        return result;
+    } catch (error) {
+        if (!(error instanceof ConversationTransientError)) throw error;
+        const state = loadState();
+        const pending = { ...(state.pending_conversations ?? {}) };
+        const prev = pending[conversationId];
+        const attempts = (prev?.attempts ?? 0) + 1;
+        if (attempts > PENDING_MAX_ATTEMPTS) {
+            delete pending[conversationId];
+            console.warn(`[Outlook] Giving up on conversation ${conversationId} after ${PENDING_MAX_ATTEMPTS} transient failures; it will sync again when it next changes.`);
+        } else if (!prev && Object.keys(pending).length >= PENDING_MAX_ENTRIES) {
+            throw error;
+        } else {
+            pending[conversationId] = {
+                attempts,
+                first_failed_at: prev?.first_failed_at ?? new Date().toISOString(),
+                retry_at: new Date(Date.now() + backoffMs(attempts)).toISOString(),
+            };
+            console.warn(`[Outlook] Conversation ${conversationId} failed transiently (attempt ${attempts}/${PENDING_MAX_ATTEMPTS}); will retry.`);
+        }
+        saveState({ ...state, pending_conversations: Object.keys(pending).length ? pending : undefined });
+        return null;
+    }
+}
+
+async function retryPendingConversations(): Promise<void> {
+    const now = Date.now();
+    const ids = Object.entries(loadState().pending_conversations ?? {})
+        .filter(([, p]) => {
+            const at = Date.parse(p.retry_at);
+            // Due once passed, or when implausibly far ahead (a clock that was ahead when it was written).
+            return !(at > now) || at > now + BACKOFF_MAX_MS;
+        })
+        .map(([id]) => id)
+        .slice(0, PENDING_RETRIES_PER_CYCLE);
+    if (ids.length === 0) return;
+    const synced: SyncedThread[] = [];
+    for (const id of ids) {
+        const result = await processConversationTracked(id);
+        if (result) synced.push(result);
+    }
+    await publishEmailSyncEvent(synced);
 }
 
 // --- Sync passes ---
 
-async function fullSync(): Promise<void> {
+async function fullSync(opts: { degraded?: boolean } = {}): Promise<void> {
     const maxEmails = getMaxEmails();
     console.log(`[Outlook] Performing full sync of the newest ${maxEmails} messages...`);
 
@@ -705,6 +1036,13 @@ async function fullSync(): Promise<void> {
     };
 
     try {
+        // Order matters (2026-12-09): capture the delta cursor BEFORE the
+        // bounded backfill. Anything that changes while the backfill runs is
+        // then replayed by the first incremental round; the reverse order
+        // would leave a gap. The cursor is promoted only after the backfill.
+        // (degraded mode — inbox too large for a cursor — skips this and the promotion.)
+        if (!opts.degraded && !(await ensureDeltaCursor())) return; // initialization continues next cycle
+
         const excluded = await excludedFolderIds();
 
         // Newest-first page walk until we have maxEmails messages; drafts and
@@ -734,7 +1072,7 @@ async function fullSync(): Promise<void> {
         }
 
         if (conversationIds.length === 0) {
-            saveState({ ...loadState(), deltaLink: await fetchLatestDeltaLink(), last_sync: new Date().toISOString() });
+            if (!opts.degraded) promoteDeltaCursor();
             console.log('[Outlook] Full sync complete. No conversations found.');
             return;
         }
@@ -754,12 +1092,12 @@ async function fullSync(): Promise<void> {
 
         const synced: SyncedThread[] = [];
         for (const conversationId of conversationIds) {
-            const result = await processConversation(conversationId);
+            const result = await processConversationTracked(conversationId);
             if (result) synced.push(result);
         }
 
         await publishEmailSyncEvent(synced);
-        saveState({ ...loadState(), deltaLink: await fetchLatestDeltaLink(), last_sync: new Date().toISOString() });
+        if (!opts.degraded) promoteDeltaCursor();
 
         await serviceLogger.log({
             type: 'run_complete',
@@ -774,6 +1112,11 @@ async function fullSync(): Promise<void> {
         console.log('[Outlook] Full sync complete.');
     } catch (error) {
         console.error('[Outlook] Error during full sync:', error);
+        try {
+            noteInitFailure(error);
+        } catch (stateError) {
+            console.error('[Outlook] Could not record initialization failure:', stateError);
+        }
         await ensureRun();
         await serviceLogger.log({
             type: 'error',
@@ -833,7 +1176,7 @@ async function backfillMissingRecentConversations(lookbackDays: number): Promise
 
     const synced: SyncedThread[] = [];
     for (const conversationId of missing) {
-        const result = await processConversation(conversationId);
+        const result = await processConversationTracked(conversationId);
         if (result) synced.push(result);
     }
 
@@ -859,19 +1202,34 @@ async function deltaSync(deltaLink: string): Promise<void> {
     try {
         // Replay the delta chain: changed/new inbox messages since last tick.
         const touched = new Set<string>();
-        let url: string | undefined = deltaLink;
-        let newDeltaLink: string | undefined;
-        while (url) {
-            const page: GraphListResponse<GraphMessage> = await OutlookClientFactory.graphFetch<GraphListResponse<GraphMessage>>(url);
-            for (const msg of page.value ?? []) {
-                if (msg['@removed']) continue; // prune keeps the cache in step
-                // Drafts are not incoming mail: composer autosaves must not
-                // leak into markdown/events or re-run the classifier.
-                if (msg.isDraft) continue;
-                if (msg.conversationId) touched.add(msg.conversationId);
+        const unresolved: string[] = [];
+        const { deltaLink: newDeltaLink } = await walkDeltaPages(deltaLink, {
+            onItems: (items) => {
+                for (const msg of items) {
+                    if (msg['@removed']) continue; // prune keeps the cache in step
+                    // Drafts are not incoming mail: composer autosaves must not
+                    // leak into markdown/events or re-run the classifier.
+                    if (msg.isDraft) continue;
+                    if (msg.conversationId) touched.add(msg.conversationId);
+                    // A cursor issued with a narrower $select (e.g. by an older build) yields
+                    // id-only items; resolve them below instead of silently dropping the change.
+                    else if (msg.id && msg.isDraft === undefined) unresolved.push(msg.id);
+                }
+            },
+        });
+        for (const id of unresolved.slice(0, DELTA_RESOLVE_MAX)) {
+            try {
+                const m = await OutlookClientFactory.graphFetch<GraphMessage>(
+                    `/me/messages/${encodeURIComponent(id)}?$select=conversationId,isDraft`,
+                );
+                if (m?.conversationId && !m.isDraft) touched.add(m.conversationId);
+            } catch (err) {
+                if (err instanceof GraphError && err.status === 404) continue; // deleted since
+                throw err; // anything else: do not advance the cursor past an unresolved change
             }
-            newDeltaLink = page['@odata.deltaLink'] ?? newDeltaLink;
-            url = page['@odata.nextLink'];
+        }
+        if (unresolved.length > DELTA_RESOLVE_MAX) {
+            throw new DeltaCursorError('Too many unresolvable delta items; re-initializing');
         }
 
         if (touched.size === 0) {
@@ -897,7 +1255,7 @@ async function deltaSync(deltaLink: string): Promise<void> {
 
         const synced: SyncedThread[] = [];
         for (const conversationId of conversationIds) {
-            const result = await processConversation(conversationId);
+            const result = await processConversationTracked(conversationId);
             if (result) synced.push(result);
         }
         // Notify for the delta-derived threads only — the older backfilled
@@ -920,10 +1278,10 @@ async function deltaSync(deltaLink: string): Promise<void> {
             summary: { threads: conversationIds.length },
         });
     } catch (error) {
-        if (error instanceof GraphError && (error.status === 410 || error.status === 404)) {
+        if ((error instanceof GraphError && (error.status === 410 || error.status === 404)) || error instanceof DeltaCursorError) {
             // Delta token expired — clear it and rebuild via full sync.
             console.log('[Outlook] Delta link expired. Falling back to full sync.');
-            saveState({ ...loadState(), deltaLink: undefined });
+            saveState({ ...loadState(), deltaLink: undefined, delta_init: undefined });
             await fullSync();
             return;
         }
@@ -1085,6 +1443,37 @@ export function resetCooldownNoticeForTests(): void {
     lastCooldownNoticeUntil = 0;
 }
 
+/**
+ * Inbox too large for an incremental cursor: keep recent mail flowing with the
+ * ordinary bounded newest-N refresh (at most every 15 min) instead of looping on
+ * initialization, and say so once per process where the sync activity feed shows it.
+ */
+let blockedNoticeLogged = false;
+async function degradedRecentRefresh(blocked: NonNullable<DeltaInitState['blocked']>): Promise<void> {
+    if (!blockedNoticeLogged) {
+        blockedNoticeLogged = true;
+        console.warn(`[Outlook] Incremental sync unavailable: inbox exceeds the ${DELTA_MAX_PAGES}-page initialization limit. Showing the newest messages only; retrying initialization after ${blocked.until}.`);
+        try {
+            await serviceLogger.log({
+                type: 'progress',
+                service: 'outlook',
+                runId: 'outlook_init_blocked',
+                level: 'warn',
+                message: 'Outlook sync is incomplete: the inbox is too large for incremental sync. Only the newest messages are kept up to date.',
+                details: { reason: blocked.reason, pagesWalked: blocked.pages, retryAfter: blocked.until },
+            });
+        } catch { /* best-effort: the console warning above already records it */ }
+    }
+    const last = Date.parse(blocked.last_refresh ?? '');
+    if (Number.isFinite(last) && Date.now() - last < RECENT_BACKFILL_INTERVAL_MS) return;
+    // Stamp the ATTEMPT first: a refresh that keeps failing must not retry every cycle.
+    const fresh = loadState();
+    if (fresh.delta_init?.blocked) {
+        saveState({ ...fresh, delta_init: { ...fresh.delta_init, blocked: { ...fresh.delta_init.blocked, last_refresh: new Date().toISOString() } } });
+    }
+    await fullSync({ degraded: true });
+}
+
 export async function performSync(): Promise<void> {
     if (!fs.existsSync(SYNC_DIR)) fs.mkdirSync(SYNC_DIR, { recursive: true });
     if (!fs.existsSync(ATTACHMENTS_DIR)) fs.mkdirSync(ATTACHMENTS_DIR, { recursive: true });
@@ -1102,24 +1491,46 @@ export async function performSync(): Promise<void> {
         const gapMs = state.last_sync ? Date.now() - new Date(state.last_sync).getTime() : 0;
         const gapTooLarge = gapMs > LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
 
-        if (!state.deltaLink) {
-            console.log('[Outlook] No delta link found, starting full sync...');
+        // A persisted cursor must be a Graph URL; anything else is discarded.
+        if (state.deltaLink && !isGraphCursorUrl(state.deltaLink)) {
+            console.warn('[Outlook] Persisted delta link is not a Graph URL — discarding it.');
+            saveState({ ...state, deltaLink: undefined });
+            state.deltaLink = undefined;
+        }
+
+        const blocked = state.deltaLink ? undefined : state.delta_init?.blocked;
+        if (blocked && Date.parse(blocked.until) > Date.now()) {
+            await degradedRecentRefresh(blocked);
+        } else if (!state.deltaLink) {
+            if (blocked) saveState({ ...loadState(), delta_init: undefined }); // the wait is over: one fresh attempt
+            const backoffMs = initBackoffRemainingMs(blocked ? loadState() : state);
+            if (backoffMs > 0) {
+                console.log(`[Outlook] Delta initialization backing off for another ${Math.ceil(backoffMs / 1000)}s.`);
+                return;
+            }
+            console.log(state.delta_init
+                ? '[Outlook] Resuming delta initialization...'
+                : '[Outlook] No delta link found, initializing delta sync...');
             await fullSync();
         } else if (cacheMissing) {
             console.log('[Outlook] Delta link present but inbox cache empty — running full sync to backfill snapshots...');
             await fullSync();
         } else if (gapTooLarge) {
             console.log(`[Outlook] Last sync older than ${LOOKBACK_DAYS} days — running count-bounded full sync instead of delta replay...`);
-            saveState({ ...loadState(), deltaLink: undefined });
+            saveState({ ...loadState(), deltaLink: undefined, delta_init: undefined });
             await fullSync();
         } else {
             await deltaSync(state.deltaLink);
         }
 
+        await retryPendingConversations();
+
         // Quota-tight: keep heavy maintenance passes paused during a cooldown
         // or the 60s grace right after one.
+        // pruneInboxCache lists the ENTIRE inbox (500 per page): never while a huge inbox is still
+        // being initialized or is blocked from incremental sync (2026-12-09).
         if (!outlookQuotaTight()) {
-            await pruneInboxCache();
+            if (!loadState().delta_init) await pruneInboxCache();
             await sweepUnclassifiedSnapshots();
         }
 
