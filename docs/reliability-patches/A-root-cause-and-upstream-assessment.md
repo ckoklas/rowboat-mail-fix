@@ -68,8 +68,8 @@ base; "suspected" means consistent with the evidence but not established.
   plausible. **Not established for the Codex backend**: no live call was
   authorized. No schema change was made. Proposed live check: see
   [F](F-deployment-and-rollback-runbook.md) "Owner-authorized diagnostics".
-- The `gpt-6-luna` failures (502 turns) have no established cause; the model id
-  may be unavailable, but the counters do not show it.
+- The failures reported for a second Codex model id (502 turns) have no
+  established cause; the id may be unavailable, but the counters do not show it.
 - Partial execution: a `note_creation` turn that fails after writing notes is
   re-run later (at-least-once). A targeted reproduction was not built; the
   corrections remove the main source of repeated attempts but do not make note

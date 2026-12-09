@@ -16,8 +16,9 @@ Placeholders: `<core-container>`, `<core-image>`, `<workdir-mount>`,
   entrypoint, mounts, env) must be reproduced from **its own** recipe from the
   candidate commit and re-smoke-tested. Do not call a candidate
   production-equivalent until that is done.
-- The Harbor image/Keycloak/PostgreSQL are unaffected: `git diff --stat
-  <base> <candidate> -- apps/harbor` is empty.
+- Other services in the deployment (Harbor and its database, identity provider,
+  reverse proxies) are unaffected: `git diff --stat <base> <candidate> --
+  apps/harbor` is empty.
 
 ## 1. Preconditions
 1. Record what is running: image tag **and id**, source commit, container
@@ -47,7 +48,8 @@ ingestion respected, positive control).
 ## 5. Replace only the core container
 Recreate `<core-container>` from `<candidate image>` with **identical**
 configuration and the **same** volume mounts, networks and restart policy.
-Do not recreate Harbor, Keycloak, PostgreSQL, the reverse proxies or relays.
+Do not recreate any other service in the deployment (Harbor, databases, identity
+provider, proxies, relays).
 No config migration is required: new state fields are optional and new files
 are created on demand.
 
