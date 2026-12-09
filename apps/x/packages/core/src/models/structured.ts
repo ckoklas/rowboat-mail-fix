@@ -7,6 +7,7 @@ import {
 } from "ai";
 import type { z } from "zod";
 import { PrefixLogger } from "@x/shared";
+import { isMalformedOutput } from "./ai-error.js";
 
 const log = new PrefixLogger("StructuredOutput");
 
@@ -24,6 +25,18 @@ export interface GenerateObjectSafeOptions<T> {
      * run on a local model should enable this.
      */
     retry?: boolean;
+    /**
+     * Background callers only (2026-12-09). With `retry`, make the reinforced
+     * retry apply to malformed model OUTPUT only — never to a provider rejection
+     * (HTTP 400/401/403/404/429, cancellation), which a "return only JSON"
+     * instruction cannot fix and which used to double the wire attempts. The
+     * retry call runs with maxRetries: 0 (the first call already reached the
+     * endpoint), so a malformed-output path costs at most two calls; and a retry
+     * that fails for a different actionable reason (e.g. quota) is thrown instead
+     * of the earlier parse error. Default false: user-facing callers (Huddles,
+     * the chat permission classifier) keep their exact previous behavior.
+     */
+    boundedRetry?: boolean;
     /**
      * Extra generation options forwarded verbatim to generateObject on both
      * attempts — the shape directCallReasoningOptions returns (providerOptions
@@ -66,7 +79,7 @@ export async function generateObjectSafe<T>(
             log.log("salvaged schema-valid JSON from a malformed response");
             return salvaged;
         }
-        if (!options.retry) {
+        if (!options.retry || (options.boundedRetry && !isMalformedOutput(error))) {
             throw error;
         }
         log.log(
@@ -82,6 +95,7 @@ export async function generateObjectSafe<T>(
                 instructions: system,
                 prompt: options.prompt,
                 schema: options.schema,
+                ...(options.boundedRetry ? { maxRetries: 0 } : {}),
                 ...(options.generateOptions ?? {}),
             });
             return { object: result.object, usage: result.usage };
@@ -91,7 +105,7 @@ export async function generateObjectSafe<T>(
                 log.log("salvaged schema-valid JSON from the retry response");
                 return retrySalvaged;
             }
-            throw error;
+            throw options.boundedRetry && !isMalformedOutput(retryError) ? retryError : error;
         }
     }
 }

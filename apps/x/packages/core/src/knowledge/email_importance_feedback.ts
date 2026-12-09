@@ -162,6 +162,7 @@ export async function maybeDistillImportanceRules(): Promise<void> {
             prompt: `Corrections (oldest first):\n${correctionLines}${existingRules}`,
             schema: DistilledRules,
             retry: true,
+            boundedRetry: true,
             generateOptions: reasoning,
         }));
 

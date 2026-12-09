@@ -3,6 +3,7 @@ import { PrefixLogger } from '@x/shared/dist/prefix-logger.js';
 import { fetchTask, patchTask, prependRunId } from './fileops.js';
 import { getBackgroundTaskAgentModel } from '../models/defaults.js';
 import { startHeadlessAgent, startWhenPossible } from '../runtime/assembly/headless-app.js';
+import { BackgroundAiCooldownError } from '../knowledge/background_ai_backoff.js';
 import { buildTriggerBlock } from '../runtime/assembly/build-trigger-block.js';
 import { backgroundTaskBus } from './bus.js';
 import { capture } from '../analytics/posthog.js';
@@ -159,7 +160,9 @@ export async function runBackgroundTask(
         // so deferring here would deadlock the turn. Only autonomous
         // triggers (cron/window/event) defer.
         const start = trigger === 'manual' ? startHeadlessAgent : startWhenPossible;
-        const handle = await start({
+        let handle: Awaited<ReturnType<typeof start>>;
+        try {
+            handle = await start({
             agentId: 'background-task-agent',
             message: buildMessage(slug, task, trigger, context, codeProject),
             useCase: 'background_task_agent',
@@ -169,6 +172,14 @@ export async function runBackgroundTask(
             ...(effort ? { reasoningEffort: effort } : {}),
             throwOnError: true,
         });
+        } catch (err) {
+            // The AI provider is paused (quota/throttling): not a failed run, and nothing to report.
+            if (err instanceof BackgroundAiCooldownError) {
+                log.log(`${slug} — skip: ${err.message}`);
+                return { slug, runId: null, summary: null, error: 'AI provider paused' };
+            }
+            throw err;
+        }
 
         const runId = handle.turnId;
         // Record this turn in the task's runs.log pointer file (newest first).
