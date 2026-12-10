@@ -286,7 +286,8 @@ async function saveAttachmentToDisk(messageId: string, att: GraphAttachment): Pr
     const filePath = path.join(ATTACHMENTS_DIR, diskName);
     if (fs.existsSync(filePath)) return diskName;
     try {
-        const bytes = await fetchAttachmentBytes(messageId, att.id);
+        // The inline-image pass of the snapshot may already hold the bytes: do not request them twice.
+        const bytes = att.contentBytes !== undefined ? att.contentBytes : await fetchAttachmentBytes(messageId, att.id);
         if (!bytes) return null;
         fs.writeFileSync(filePath, Buffer.from(bytes, 'base64'));
         console.log(`[Outlook] Saved attachment: ${diskName}`);
@@ -359,7 +360,11 @@ async function parseConversationSnapshot(
 
         let bodyHtml = isHtml && rawContent ? rawContent : undefined;
         let attachments: NonNullable<EmailThreadSnapshot['messages'][number]['attachments']> = [];
-        if (msg.hasAttachments && msg.id) {
+        // Graph's `hasAttachments` does not count inline attachments, so a message whose only attachments are inline
+        // images reports false (2026-12-10). A `cid:` image reference in the HTML is the other signal that there is
+        // something to resolve; a message with neither costs no attachment request.
+        const hasCidImages = !!bodyHtml && /src\s*=\s*["']?cid:/i.test(bodyHtml);
+        if ((msg.hasAttachments || hasCidImages) && msg.id) {
             try {
                 const metadata = await listAttachmentMetadata(msg.id);
 
@@ -368,21 +373,27 @@ async function parseConversationSnapshot(
                 // is nothing left to match, and inlined images would be
                 // double-reported as regular attachments.
                 const originalHtml = bodyHtml;
+                // Inline images that were actually baked into the HTML: only these are left out of the attachment list.
+                const embedded = new Set<string>();
 
                 // Inline images referenced via cid: get baked into the HTML.
-                if (originalHtml && /src\s*=\s*["']?cid:/i.test(originalHtml)) {
+                if (originalHtml && hasCidImages) {
                     // The listing has no contentId (see listAttachmentMetadata). The single-attachment response that
-                    // returns the bytes also carries it, so each candidate still costs exactly one request. It is
-                    // recorded on the metadata entry so the real-attachment filter below can tell which inline
-                    // images were inlined.
+                    // returns the bytes also carries it, so each candidate costs exactly one request.
                     const inline = metadata.filter((a) => a.isInline && a.id && (a.contentType ?? '').startsWith('image/'));
                     const withBytes: Array<{ contentId: string; contentType: string; bytes: string }> = [];
                     for (const att of inline) {
                         try {
                             const full = await fetchAttachment(msg.id, att.id!);
-                            if (full?.contentId) att.contentId = full.contentId;
-                            if (full?.contentId && full.contentBytes) {
-                                withBytes.push({ contentId: full.contentId, contentType: att.contentType || 'image/png', bytes: full.contentBytes });
+                            const cid = full?.contentId?.replace(/^<|>$/g, '').trim();
+                            const referencedInHtml = !!cid && new RegExp(`cid:${cid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(originalHtml);
+                            if (referencedInHtml && full?.contentBytes) {
+                                withBytes.push({ contentId: full!.contentId!, contentType: att.contentType || 'image/png', bytes: full!.contentBytes! });
+                                embedded.add(att.id!);
+                            } else if (full) {
+                                // Not embedded (no usable bytes, or nothing refers to it): it stays an attachment, and the
+                                // bytes already fetched are what saveAttachmentToDisk uses instead of requesting them again.
+                                att.contentBytes = full.contentBytes ?? '';
                             }
                         } catch (err) {
                             console.warn(`[Outlook] inline image fetch failed for ${att.name ?? att.id}:`, err);
@@ -391,15 +402,11 @@ async function parseConversationSnapshot(
                     if (withBytes.length > 0) bodyHtml = inlineCidImages(originalHtml, withBytes);
                 }
 
-                // Real attachments: everything except inline images that are
-                // actually referenced in the HTML body.
+                // Real attachments: everything except inline images that were
+                // actually embedded in the HTML body.
                 for (const att of metadata) {
                     if (!att.id || !att.name) continue;
-                    const cid = att.contentId?.replace(/^<|>$/g, '').trim();
-                    const referencedInHtml = !!cid && !!originalHtml
-                        && new RegExp(`cid:${cid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(originalHtml);
-                    const isInlineImage = (att.contentType ?? '').startsWith('image/') && att.isInline && referencedInHtml;
-                    if (isInlineImage) continue;
+                    if (embedded.has(att.id)) continue;
                     if (opts.downloadAttachments) {
                         await saveAttachmentToDisk(msg.id, att);
                     }
