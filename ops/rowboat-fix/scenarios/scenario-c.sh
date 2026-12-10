@@ -1,6 +1,8 @@
 set -u
-cd /work/stable/apps/x && npm run shared >/dev/null 2>&1; npm run spaces-client >/dev/null 2>&1; npm run core >/dev/null 2>&1
-DIST=/work/stable/apps/x/packages/core/dist
+# TREE: the tree in the validation volume to run (default: stable). The scenario runs the BUILT core of that tree.
+TREE=${TREE:-stable}
+cd /work/$TREE/apps/x && npm run shared >/dev/null 2>&1; npm run spaces-client >/dev/null 2>&1; npm run core >/dev/null 2>&1
+DIST=/work/$TREE/apps/x/packages/core/dist
 WD=$(mktemp -d /tmp/scenario-c-XXXX)
 cp /work/scenario-c.mjs /tmp/scenario-c.mjs
 node /tmp/scenario-c.mjs $DIST $WD 1; echo "phase 1 exit code: $? (137 = SIGKILL)"
