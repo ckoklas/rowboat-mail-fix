@@ -1,5 +1,8 @@
 # syntax=docker/dockerfile:1
 #
+# SUPERSEDED for release validation (2026-12-09): the release image is built with the deployment's own Dockerfile,
+# which is kept outside this repository. This file remains a GENERIC reference recipe only.
+#
 # Production-COMPATIBLE headless rowboat-server image (2026-12-09), used to validate the release
 # candidate under the runtime conditions of a Debian 12 deployment: node:22-bookworm-slim,
 # pnpm 10.20.0, linux/amd64, application in /app, UID/GID 10001:10001, persistent home at
