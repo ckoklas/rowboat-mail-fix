@@ -10,7 +10,10 @@ process.env.ROWBOAT_WORKDIR = fs.mkdtempSync(path.join(os.tmpdir(), 'x-outlook-m
 const { classifyThread } = vi.hoisted(() => ({
   classifyThread: vi.fn(async () => ({ importance: 'important', category: 'correspondence', knowledge: 'extract' })),
 }));
-vi.mock('./classify_thread.js', () => ({ classifyThread }));
+vi.mock('./classify_thread.js', () => ({
+  // sync_outlook's sweeps also import these; a factory mock that lacks them makes the sweep throw (and be swallowed).
+  classifierPausedUntil: async () => null,
+  shouldStopRetryingDeferred: () => false, classifyThread }));
 vi.mock('../di/container.js', () => ({ default: { resolve: vi.fn() } }));
 vi.mock('../services/service_logger.js', () => ({
   serviceLogger: {
@@ -51,7 +54,10 @@ function route(url: string): unknown {
   const u = decodeURIComponent(url);
   if (/^\/me\/mailFolders\/[a-z]+\?\$select=id$/.test(u)) return { id: u.split('/')[3].split('?')[0] };
   if (u.startsWith('/me?')) return { mail: 'owner@example.test', displayName: 'Owner' };
-  if (u.includes('messages/delta') && u.includes('deltatoken=latest')) return { '@odata.deltaLink': DELTA };
+  // Delta initialization: the resumable flow walks `/messages/delta?$select=id`
+  // (one page here) and takes its terminal link. The legacy `$deltatoken=latest`
+  // request is kept so this fixture also describes the base behaviour.
+  if (u.includes('messages/delta') && (u.includes('deltatoken=latest') || u.includes('$select=id'))) return { value: [], '@odata.deltaLink': DELTA };
   if (u.startsWith('https://graph.microsoft.com/') && u.includes('$deltatoken=SYNTHETIC')) {
     return { value: deltaChanges.map(wire), '@odata.deltaLink': DELTA };
   }
