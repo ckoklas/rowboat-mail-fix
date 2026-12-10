@@ -1,8 +1,11 @@
+# The steps of the build/test gate, run inside the container by full-gate.sh, which puts gate-lib.sh in front of this file.
+# Every step goes through gate_step, and the last command is gate_finish: the script's exit status is the gate's verdict.
+# (Until 2026-12-10 a step's failure was printed but never returned, so this script exited 0 whatever failed.)
 cd apps/x
-step() { name=$1; shift; echo "### $name"; rc=0; "$@" > /work/logs-$$.tmp 2>&1 || rc=$?; tail -${TAILN:-25} /work/logs-$$.tmp; echo "### $name => exit $rc"; }
-step "shared build" npm run shared
-step "spaces-client build" npm run spaces-client
-step "core build" npm run core
-TAILN=60 step "test:core (vitest)" bash -c 'cd packages/core && npx vitest run --maxWorkers=6'
-step "typecheck:core" npm run typecheck:core
-step "lint" npm run lint
+gate_step "shared build" npm run shared
+gate_step "spaces-client build" npm run spaces-client
+gate_step "core build" npm run core
+GATE_TAIL=60 gate_step "test:core (vitest)" bash -c 'cd packages/core && npx vitest run --maxWorkers=6'
+gate_step "typecheck:core" npm run typecheck:core
+gate_step "lint" npm run lint
+gate_finish
