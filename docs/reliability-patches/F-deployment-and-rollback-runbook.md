@@ -9,20 +9,15 @@ Placeholders: `<core-container>`, `<core-image>`, `<workdir-mount>`,
 `<candidate-sha12>`. Do not copy private identifiers into this public repo.
 
 ## 0. Dependencies that are NOT in this repository
-- **The deployment's own image recipe.** Upstream ships no production headless
-  Dockerfile. `ops/rowboat-fix/Dockerfile.headless-bookworm` is a recipe
-  **reconstructed from the stated deployment parameters** (node:22-bookworm-slim,
-  pnpm 10.20.0, linux/amd64, `/app`, UID/GID 10001:10001, home `/home/rowboat`,
-  work dir `/home/rowboat/.rowboat`, port 3220, telemetry off) and the upstream
-  build sequence. It is **not** a copy of the deployment's Dockerfile or Compose
-  file: diff it against the real ones before shipping the image it produces
-  (`ops/rowboat-fix/Dockerfile.headless` is the older generic Trixie recipe,
-  no longer exercised by `rc-smoke.sh`). Anything the diff shows (entrypoint,
-  extra packages, env, health-check timing, read-only root, tmpfs) must be
-  reproduced and smoke-tested again. One known gap to compare: the headless
-  terminal starts `$SHELL` or `/bin/zsh` (`terminal/terminal.ts`), and the slim
-  image has `bash` but no `zsh` and sets no `SHELL`; the deployment's recipe
-  must say which it uses if the terminal is in use.
+- **The deployment's own image recipe is not in this repository, on purpose.**
+  Upstream ships no production headless Dockerfile. The release image is built
+  from the exact release commit with **the deployment's own Dockerfile and build
+  context rules** (kept outside the repository), changing only: the Node base
+  image pinned to a digest, `ENV SHELL=/bin/bash` (the headless terminal starts
+  `$SHELL` or `/bin/zsh`, which the slim image does not contain), and OCI labels.
+  `ops/rowboat-fix/Dockerfile.headless-bookworm` and `Dockerfile.headless` are
+  generic reference recipes only. The image identity, archive checksum and the
+  Dockerfile diff are recorded in the owner's local release manifest, not here.
 - Other services in the deployment (Harbor and its database, identity provider,
   reverse proxies) are unaffected: `git diff --stat <base> <candidate> --
   apps/harbor` is empty.
@@ -216,3 +211,83 @@ These need live access and were deliberately not done:
    required-nullable shape (probe B); a rejection of A with an acceptance of B
    confirms the correction was the relevant one. Until then it is a documented
    standards-compliance fix, not a verified cure for the production 400s.
+
+## 12. Harbor and the coordinated upgrade (plan — not an authorization)
+What changed upstream and why it matters here is in [K](K-upstream-synchronization-and-harbor-upgrade.md).
+The core image does **not** depend on Harbor, a client, or the order of upgrades;
+Harbor is needed only for scheduled wake-ups and the Team map.
+
+**Order (from the tested compatibility, not assumed).** (1) Backups. (2) The core
+image, with ingestion still paused, on its own. (3) Harbor, as a separate step.
+(4) Desktop/web clients last: a *new* renderer against an *old* Harbor shows a
+failing Team map (404) on every refresh, the reverse is harmless. Upgrade no
+client before its Harbor.
+
+**Backups (verify each).**
+- Harbor: a PostgreSQL dump taken with the server's major-version tools
+  (`pg_dump -Fc`) is a consistent snapshot of the database without stopping
+  anything; a copy of the live data directory is **not**. Also keep the migration
+  ledger (`select id, applied_at from schema_migrations`), the blob store
+  (S3 bucket or `BLOBS_DIR` volume) and Harbor's environment/config, and the
+  running image's tag **and id**.
+- Rowboat core: the work directory is written continuously; a copy of a running
+  one is not a transactionally consistent backup. Keep ingestion paused, quiesce
+  (stop the core container briefly) for the copy, and keep the copy off the volume.
+- Do none of this against production without the owner's go-ahead; nothing here
+  was done.
+
+**Harbor cutover facts.** Migrations apply **at process start with no opt-out**,
+so the moment the new Harbor starts on the production database 078 is applied.
+Run exactly one instance (upstream's stated limit; see K for the concurrent-claim
+observation). Wake-ups stay inert until an entry is saved with the flag and a
+space-agent model is configured; **to keep them off at first, do not configure the
+space-agent model** (`HARBOR_BILLING_*` / `HARBOR_SPACE_AGENT_MODEL_*`).
+
+**Rollback.**
+- *Core image:* as sections 3 and 10; unchanged by this release.
+- *Harbor image:* the previous image starts on the migrated database and serves
+  every read and write tested (disposable PostgreSQL 18, real previous image;
+  results in D). The new tables **remain**; they are empty unless wake-ups were
+  used, and the previous code ignores them and does not block deleting a space.
+- *Schema:* there is no down-migration and none should be written. Restoring the
+  pre-upgrade dump is the only schema rollback, and it loses everything written
+  since; dropping the two tables by hand is possible but only worthwhile after
+  confirming nothing uses them.
+- *Effects that outlive a rollback:* wake-ups that already ran (messages posted,
+  model spend, apps read, other agents mentioned). The flag stays in the entry's
+  data while the rule rows are not maintained by the old code, so rules and entries
+  can disagree if entries were edited under the old code: clear the flags (or turn
+  the space agents off) **before** rolling Harbor back if wake-ups were enabled.
+- Never delete the Outlook delta cursor, and never restore the whole Rowboat work
+  directory, as a general recovery: section 10 has the targeted procedures.
+
+**Essential checks after a cutover** (the rest are optional feature checks):
+core and Harbor health; existing sign-in; existing Spaces, conversations and
+Huddles open; MCP tools and the ACP integration respond; for Outlook, delta state
+present and incremental sync running with ingestion deliberately resumed only
+as in section 8; no growth of the pending-conversation list. Optional: mobile
+connection, the Team map, a scheduled wake-up in a test space once the model is
+configured and the owner decides to enable them. The two standalone live
+diagnostics (section 11) are not prerequisites.
+
+**Information needed to build a production-equivalent Harbor image** (the
+repository cannot supply it; none of it is requested here):
+1. Is the running image the official Dockerfile unmodified, or a modified copy or
+   pipeline, and which exact base (the official one is the moving tag `node:22-slim`)?
+2. Where does the image live and how is it deployed and stopped (SIGTERM handling)?
+3. The environment variable *names* and sources: is `HARBOR_MODE=deployment` set
+   (without it the container boots development authentication); `APEX_DOMAIN`,
+   `AUTH_ISSUER`, `PORT`, the pool size; which of the internal, integration, web,
+   billing, space-agent-model, maritime and blob variables are set.
+4. The PostgreSQL version and where it runs, connection and TLS settings, and the
+   existing backup/restore procedure.
+5. The blob store (S3 or a volume).
+6. The front door: proxy or load balancer, wildcard host routing and certificates,
+   WebSocket (`/v1/live`) upgrade and timeouts, public URLs.
+7. How the secrets are injected and whether the sealing key ever rotated.
+8. How many instances run, and any health check or log shipping.
+9. Which Harbor commit is deployed, and whether it carries any non-upstream commit
+   (the deployed source was assumed to be upstream `62a5f2cd`; only its ancestry
+   was verified).
+Until those are answered, a Harbor image built from the official Dockerfile is
+**upstream-equivalent**, not production-equivalent.

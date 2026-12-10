@@ -1,6 +1,6 @@
 # B. Correction inventory
 
-Base: upstream `23968a3865204236284f2e504801ac096dfe8865`. Line counts are
+Base: upstream `85940ad884f708ceee724f11e596f57aa3af62de` (moved on 2026-12-09 from `23968a38`; no file the corrections change was touched, so every number below is identical against either base, see [K](K-upstream-synchronization-and-harbor-upgrade.md)). Line counts are
 measured `git diff --numstat` against the base; "code-only" excludes comment
 and blank lines. Production code is reported separately from tests, docs and
 tooling.

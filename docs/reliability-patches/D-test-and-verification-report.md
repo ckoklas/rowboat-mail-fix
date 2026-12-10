@@ -342,3 +342,67 @@ platform not asserted: guard, image label and post-build check; unlabelled helpe
 containers now carry the project label. The reviewer found no behavioral change
 beyond the documented ones. Lint caught one more error in the new test after the
 review; fixed before the final runs.
+
+# Upstream synchronization (2026-12-09)
+
+Evidence is for the integrated source `236d184e3` (`deployment/stable` after the
+merge of upstream `85940ad8`); nothing under `apps/` changed afterwards, only
+docs and ops tooling. Docker, network off except where stated. The decision and
+the upstream facts are in [K](K-upstream-synchronization-and-harbor-upgrade.md).
+
+| Check | Result |
+|---|---|
+| Builds (shared, spaces-client, core) | exit 0 |
+| Core suite | 125 files, **1358 / 1358** |
+| Harbor typecheck / tests | exit 0 / 94 files, **1238 passed, 1 skipped** |
+| `apps/x`, every workspace (shared, spaces-client, core, client, server, renderer, mobile) | 242 files, 2066 passed, **2 failed** (below) |
+| `apps/x` typecheck (all packages) / lint | exit 0 / exit 0 |
+| Process kill during Outlook initialization (real SIGKILL of the built `dist/`) | restarts with a usable cursor, `delta_init` cleared, mirror intact |
+| Rollback matrix: candidate writes 10 states, the **unmodified previous base** reads them | 10 / 10 produce, 7 / 7 consume |
+| Metrics (call counts, same harness on base and candidate) | unchanged: quota storm 1 model call, invalid schema 4 in 20 min, malformed output 2 wire attempts |
+| Production tree = the three corrections merged onto the new base, each present once | identical |
+| Custom footprint against the new base | 17 files, +1510 / −97 (1054 code-only); unchanged by the base move |
+
+**The two failures are upstream's, not a regression.** `my-tasks-view.test.tsx` and
+`task-card.test.tsx` hard-code a due date of `2026-12-10` and expect the text
+"Due Dec 10"; from Dec 10 in the machine's time zone the UI says "Due today". With
+`TZ=America/Los_Angeles` (still Dec 9 when run) both files pass, 20 / 20. The
+renderer, mobile, spaces-client, shared and Harbor trees are byte-identical to
+upstream (`git diff` against the base is empty), so these tests fail the same way
+on any checkout on or after that date until upstream changes the fixture.
+A helper bug of ours also surfaced: `scenario-i.sh` aborted at the (clean)
+typecheck step because its output filter matched nothing and `grep` exited 1 under
+`set -e`; typecheck and lint were then run directly, and the helper is fixed.
+
+**Harbor migration, real PostgreSQL 18.7 in an internal Docker network (no
+external access), synthetic data.** One scenario, code level then image level:
+| Step | Result |
+|---|---|
+| The deployed Harbor code builds a database (76 numbered migrations) and seeds spaces, members, an agent, threads, a reaction, a recurring calendar entry | ok |
+| New code applies the ladder | exactly `078-space-agent-wake-ups`; every pre-existing table has an identical content digest; both wake-up tables empty |
+| Applying again | no-op, ledger rows including `applied_at` unchanged |
+| Constraints | cascade foreign key to `spaces`, unique (space, entry, scheduled_for), status check present |
+| Wake-up store, 8 concurrent callers | one winner for a rule, one winner for a run |
+| **Observation:** two pending runs of one entry, 8 concurrent claimers | **both claimed** (two `running` rows): the guard is not race-free; keep Harbor at one instance |
+| Recurrence (daily across a DST change, weekly Mon/Wed, monthly day 31 skipping February, ended repeat, past one-off, all-day) | next starts as expected |
+| Archived space and a space without an agent | not woken; woken again once unarchived |
+| Failed run | back to pending from a later time, not taken early, attempts counted; a stale `running` run is ended as failed, not re-run |
+| **Previous Harbor code on the migrated database** | starts although its ladder ends at 077, reads data the new code wrote, writes, and deletes a space that holds wake-up rows |
+| Back to the new code | clean no-op |
+| Fresh database vs upgraded database | identical columns, constraints, indexes |
+| **Official images, unmodified `apps/harbor/Dockerfile`** (the previous image seeds, the new image migrates, the previous image runs again) | 22 / 22; the Team route is 200 on the new image and 404 on the previous one; `pg_dump --schema-only` of the fresh and the upgraded database identical |
+
+Both Harbor images are **upstream-equivalent**: they come from the official
+Dockerfile, which runs as root, boots development authentication unless
+`HARBOR_MODE=deployment` is set, and floats on `node:22-slim`. They say nothing
+about the deployment's own Harbor packaging, which has not been supplied. The
+scheduled-agent behaviors not listed above (the 30-minute timeout, the 12-hour
+catch-up window, retry accounting through a real model failure) are covered by
+upstream's own suites (Harbor above) or were read, not run with a live model.
+
+**Not run:** live providers, Graph, Codex, ACP or Claude Code authentication, a
+mailbox, a real Huddle, a phone, the Electron or web client against these
+servers, multi-instance Harbor, and loading the exported image on another Docker
+engine. A newer-upstream rehearsal was deliberately not repeated (the base is
+frozen).
+
