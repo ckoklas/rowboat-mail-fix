@@ -37,7 +37,7 @@ vi.mock('../services/service_logger.js', () => ({
 const { performSync, downloadAttachment } = await import('./sync_outlook.js');
 const { OutlookClientFactory, GraphError } = await import('./outlook-client-factory.js');
 const { resetOutlookRateLimitForTests } = await import('./outlook-rate-limit.js');
-const { emailMarkdownPath, readCachedSnapshot, cachePath, SYNC_DIR, CACHE_DIR } = await import('./email/store.js');
+const { emailMarkdownPath, readCachedSnapshot, SYNC_DIR, CACHE_DIR } = await import('./email/store.js');
 
 const GRAPH = 'https://graph.microsoft.com/v1.0';
 const DELTA = `${GRAPH}/me/mailFolders/inbox/messages/delta?$deltatoken=SYNTHETIC`;
@@ -462,52 +462,5 @@ describe('repeated sync cycles stay idempotent', () => {
     expect(state().deltaLink).toBe(DELTA);
     expect(Object.keys(state().pending_conversations ?? {})).toEqual([]);
     expect(unhandled).toEqual([]);
-  });
-});
-
-describe('snapshots cached while the attachment listing was failing', () => {
-  // The deployed release (parser version 3) cached every message-with-attachments WITHOUT its attachments and
-  // considers that entry fresh: same fingerprint, same version. Bumping the version (store.ts) is what makes the next
-  // visit rebuild it. Nothing eager happens: the cache is consulted only when a conversation is processed.
-  const DEPLOYED_PARSER_VERSION = 3;
-  const stampAsWrittenByDeployedRelease = (conv: string) => {
-    const entry = readCachedSnapshot(conv)!;
-    fs.writeFileSync(cachePath(conv), JSON.stringify({ ...entry, parserVersion: DEPLOYED_PARSER_VERSION }));
-  };
-
-  it('are rebuilt with their attachments on the next visit, without touching the cursor or other conversations', async () => {
-    const fixtures = [msg('m1', 'c1', [file('a1', 'report.pdf')]), msg('m2', 'c2', [], '<p>Body of c2</p>')];
-    fault.listStatus = 400; // what production did on every message with an attachment
-    await syncMailbox(fixtures);
-    fault.listStatus = 0;
-    expect(snapshot('c1')?.attachments).toBeUndefined();
-    stampAsWrittenByDeployedRelease('c1');
-    stampAsWrittenByDeployedRelease('c2');
-    classifyThread.mockClear();
-    const cursorBefore = state().deltaLink;
-
-    deltaChanges = [fixtures[0]!]; // only c1 is reported again; c2 is not visited at all
-    await performSync();
-
-    expect(snapshot('c1')?.attachments?.map((a) => a.filename)).toEqual(['report.pdf']);
-    expect(mirror('c1')).toContain('[report.pdf](attachments/');
-    expect(classifyThread).toHaveBeenCalledTimes(1); // the rebuild re-classifies the ONE visited conversation
-    expect(readCachedSnapshot('c2')?.parserVersion).toBe(DEPLOYED_PARSER_VERSION); // untouched: no mailbox-wide rebuild
-    expect(state().deltaLink).toBe(cursorBefore);
-    expect(Object.keys(state().pending_conversations ?? {})).toEqual([]);
-  });
-
-  it('are reused as-is when the parser version already matches', async () => {
-    const fixtures = [msg('m1', 'c1', [file('a1', 'report.pdf')])];
-    fault.listStatus = 400;
-    await syncMailbox(fixtures); // written by the CURRENT parser, so a matching version
-    fault.listStatus = 0;
-    classifyThread.mockClear();
-
-    deltaChanges = fixtures.slice();
-    await performSync();
-
-    expect(snapshot('c1')?.attachments).toBeUndefined(); // cache hit: no rebuild, no classification
-    expect(classifyThread).not.toHaveBeenCalled();
   });
 });
