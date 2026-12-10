@@ -1,6 +1,6 @@
 # H. Controlled live diagnostics (prepared, NOT executed)
 
-Two questions remain that only live systems can answer. Both procedures need
+Three questions remain that only live systems can answer. Each procedure needs
 explicit owner authorization, a disposable test account, and synthetic data.
 The scripts refuse to run without an authorization variable (verified) and make
 no request until all guards pass. Nothing here touches the production
@@ -56,6 +56,33 @@ Script: `ops/rowboat-fix/diagnostics/codex-schema-probe.mjs` (uses the built
   | 200 | 200 | not the cause of the 400s; the correction is still standards-compliant and harmless, keep the retry safeguards |
   | 401/403/429/model error on either | — | inconclusive (credentials, quota or model): fix and rerun |
 - The classifier correction was made on the documented OpenAI rule, not on live evidence; this probe is what would establish whether it matters for the Codex backend.
+
+## 3. Does the corrected attachment query return 200, and where does `contentId` come from?
+Script: `ops/rowboat-fix/diagnostics/graph-attachment-probe.mjs` (offline test: `graph-attachment-probe.test.mjs`).
+
+- **Account:** a disposable Microsoft 365 test mailbox; an owner-supplied access token (`Mail.Read`) and the id of
+  **one** synthetic message that has attachments (ideally a file attachment, an inline image referenced by `cid:`, an
+  item attachment and a reference attachment). The probe never enumerates a mailbox.
+- **Requests (hard cap 4, GET only, no retries, redirects not followed; every one carries a `$select`, so no
+  attachment bytes are requested):**
+  1. the original: `…/attachments?$select=id,name,contentType,size,isInline,contentId`;
+  2. the corrected: `…/attachments?$select=id,name,contentType,size,isInline`;
+  3. the type-cast form: `…/attachments?$select=…,microsoft.graph.fileAttachment/contentId`;
+  4. one attachment, projected: `…/attachments/{id taken from 2}?$select=id,name,contentType,size,isInline`.
+- **Output (structure only):** status, error code, whether the error names `contentId` and the base type, item count,
+  `@odata.type` counts, the property **names** seen, whether any `contentBytes` came back, how many items carry a
+  `contentId`. Never the token, the message or attachment ids, names, sizes or content.
+- **Expected (from the documentation; none of it verified live):**
+  | Request | Expected | If different |
+  |---|---|---|
+  | 1 | 400, error names `contentId` and `microsoft.graph.attachment` | 200: the defect depends on the tenant or backend; re-open [A](A-root-cause-and-upstream-assessment.md) §5 |
+  | 2 | 200; each item has `@odata.type`; no `contentBytes`, no `contentId`; item and reference attachments listed | 4xx: the base-only select is wrong, do not deploy |
+  | 3 | unknown: 200 with `contentId` on file attachments (a one-request alternative becomes viable) or 400 (ruled out) | either result keeps the correction as it is |
+  | 4 | 200 and no `contentBytes` | 4xx: the single-attachment endpoint does not take the projection; no code change needed (the code does not project it) |
+- **Not established by this probe** (the four-request, no-bytes limit): that the *unprojected* single-attachment GET,
+  which the correction uses to read an inline image's `contentId` and to download bytes, returns `contentId`. The
+  documentation says it does (`attachment-get`, example 1); it was not observed. Checking it needs one request that
+  downloads one small synthetic attachment, which needs its own owner authorization.
 
 Stop conditions: any unexpected output, any request to a host other than
 `graph.microsoft.com` / the Codex backend, or reaching the request cap.

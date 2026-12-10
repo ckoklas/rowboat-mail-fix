@@ -59,6 +59,26 @@ base; "suspected" means consistent with the evidence but not established.
   advanced past it.
 - The delta page loop had no guard against a repeated `@odata.nextLink`.
 
+### 5. Outlook attachments are never listed: HTTP 400 on `contentId` (2026-12-10)
+- `sync_outlook.ts` `listAttachmentMetadata` requested
+  `/me/messages/{id}/attachments?$select=id,name,contentType,size,isInline,contentId`.
+  `contentId` is a property of the derived `fileAttachment` type, not of
+  `microsoft.graph.attachment` (resource docs for both), so Graph answers
+  `400 Parsing OData Select and Expand failed: Could not find a property named
+  'contentId' on type 'microsoft.graph.attachment'` for a message with
+  attachments. The error was reported from the production logs.
+- Effect: the mirror writer, the snapshot builder and on-demand download all
+  catch the failure, so no email body was lost, but no attachment was saved or
+  linked from the mirror, no inline image was inlined (in a message that also has
+  a real attachment, see [B](B-correction-inventory.md) §6), and the snapshot was
+  cached without its attachments (and looked fresh to the parser-version check).
+- No test reached it: every existing Outlook fixture sets `hasAttachments: false`.
+- Reproduction: `sync_outlook_attachments.test.ts`, whose Graph emulator applies
+  the documented base-type rule; 17 of its 23 attachment tests fail on the
+  unfixed code (18 of 25 with the two snapshot-version tests). The correction and its Graph-query decision are in
+  [B](B-correction-inventory.md) §6.
+- Upstream: no fix, issue or PR (see the table below).
+
 ## Suspected / unresolved
 - **Provider schema rejection (HTTP 400 / "invalid schema").** The AI SDK sends
   the classifier schema as `text.format = {type:"json_schema", strict:true}`
@@ -90,6 +110,7 @@ base; "suspected" means consistent with the evidence but not established.
 | Outlook delta initialization | no upstream fix or PR found |
 | AI retry bounding / provider cooldown | no upstream fix or PR found |
 | main since the base | one commit (`2828c931`, Spaces UI); touches none of the patched files |
+| Outlook attachment `contentId` select | no upstream fix, issue or PR found; upstream `main` equals the frozen base `85940ad8…`, and no upstream branch differs (checked 2026-12-10) |
 
 ## Not changed (by design)
 The shared agent runtime (Harbor package), model selection, interactive chat,
