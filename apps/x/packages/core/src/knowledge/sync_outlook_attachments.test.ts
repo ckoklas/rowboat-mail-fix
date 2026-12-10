@@ -46,10 +46,14 @@ let factory = await import('./outlook-client-factory.js');
 let limiter = await import('./outlook-rate-limit.js');
 const { emailMarkdownPath, readCachedSnapshot, cachePath, SYNC_DIR, CACHE_DIR } = await import('./email/store.js');
 
+vi.setConfig({ testTimeout: 30_000 }); // some tests build 25 MiB attachments (about 33 MB of JSON each); a loaded machine needs the room
+
 const GRAPH = 'https://graph.microsoft.com/v1.0';
 const DELTA = `${GRAPH}/me/mailFolders/inbox/messages/delta?$deltatoken=SYNTHETIC`;
 const STATE_FILE = path.join(WORKDIR, 'outlook_sync', 'sync_state.json');
 const ATTACH_DIR = path.join(SYNC_DIR, 'attachments');
+/** Mirrors AUTO_ATTACHMENT_MAX_BYTES in sync_outlook.ts: the largest attachment the background sync fetches by itself. */
+const AUTO_MAX = 25 * 1024 * 1024;
 
 // --- Synthetic Graph ---------------------------------------------------------------------------------
 
@@ -469,6 +473,7 @@ describe('an inline image is excluded from the attachment list only when it was 
   const cases: Array<[string, Partial<Att>, number | null, number]> = [
     ['empty content bytes', { contentBytesOverride: '' }, null, 1],
     ['no content bytes at all', { contentBytesOverride: null }, null, 1],
+    ['undecodable content bytes', { contentBytesOverride: '!!!!' }, null, 1],
     ['a failed download (HTTP 500)', {}, 500, 2],
   ];
 
@@ -586,6 +591,101 @@ describe('failures never cost the conversation', () => {
   });
 });
 
+describe('resource safeguards for automatic downloads', () => {
+  it('missing, empty and undecodable content is never written to disk', async () => {
+    await syncMailbox([msg('m1', 'c1', [
+      file('a1', 'empty.pdf', { contentBytesOverride: '' }),
+      file('a2', 'missing.pdf', { contentBytesOverride: null }),
+      file('a3', 'garbage.pdf', { contentBytesOverride: '!!!!' }),
+      file('a4', 'good.pdf'),
+    ])]);
+
+    expect(savedNames()).toEqual(['good.pdf']);
+    expect(attachmentNames('c1')).toEqual(['empty.pdf', 'missing.pdf', 'garbage.pdf', 'good.pdf']); // metadata is kept
+  });
+
+  it('an attachment above the automatic limit is listed but not downloaded; the on-demand download still works', async () => {
+    const huge = Buffer.alloc(AUTO_MAX + 1, 7);
+    await syncMailbox([msg('m1', 'c1', [file('big', 'archive.zip', { bytes: huge }), file('a1', 'small.pdf')])]);
+
+    expect(singleIds()).toEqual(['a1']); // the big one was never requested
+    expect(savedNames()).toEqual(['small.pdf']);
+    const entry = snapshot('c1')?.attachments?.find((a) => a.filename === 'archive.zip');
+    expect(entry).toMatchObject({ sizeBytes: AUTO_MAX + 1, messageId: 'm1', attachmentId: 'big' });
+    expect(mirror('c1')).not.toContain('archive.zip');
+    expect(mirror('c1')).toContain('Body of c1');
+
+    const result = await sync.downloadAttachment({ messageId: 'm1', savedPath: entry!.savedPath, attachmentId: 'big' });
+    expect(result).toEqual({ ok: true });
+    expect(fs.statSync(path.join(WORKDIR, entry!.savedPath)).size).toBe(AUTO_MAX + 1);
+  });
+
+  it('an attachment exactly at the limit is downloaded', async () => {
+    const edge = Buffer.alloc(AUTO_MAX, 3);
+    await syncMailbox([msg('m1', 'c1', [file('edge', 'edge.bin', { bytes: edge })])]);
+
+    expect(fs.statSync(path.join(ATTACH_DIR, savedDisk('edge.bin'))).size).toBe(AUTO_MAX);
+  });
+
+  it('trusts the bytes over a size the listing under-reports: nothing above the limit is written', async () => {
+    const huge = Buffer.alloc(AUTO_MAX + 1, 9);
+    await syncMailbox([msg('m1', 'c1', [file('big', 'claims-small.bin', { bytes: huge, reportedSize: 100 })])]);
+
+    expect(singleIds()).toEqual(['big', 'big']); // the reported size let it through to the download (mirror pass and snapshot pass)…
+    expect(savedFiles()).toEqual([]); // …and the real length kept it off the disk
+    expect(snapshot('c1')?.attachments?.[0]).toMatchObject({ filename: 'claims-small.bin', sizeBytes: 100 }); // reported as Graph said
+  });
+
+  it('an inline image above the limit is not fetched or embedded and stays reachable', async () => {
+    const huge = Buffer.alloc(AUTO_MAX + 1, 5);
+    await syncMailbox([msg('m1', 'c1', [inlineImage('big', 'big@x', { bytes: huge })], `<p>Body stays</p>${img('big@x')}`)]);
+
+    expect(singleIds()).toEqual([]); // the cid path skipped it on its listed size, and the save path did too
+    expect(snapshot('c1')?.bodyHtml).toContain('Body stays');
+    expect(snapshot('c1')?.bodyHtml).toContain('cid:big@x');
+    expect(attachmentNames('c1')).toEqual(['big.png']);
+  });
+
+  it('an inline image whose real size exceeds the limit although the listing under-reports it is not embedded', async () => {
+    const huge = Buffer.alloc(AUTO_MAX + 1, 6);
+    await syncMailbox([msg('m1', 'c1', [inlineImage('big', 'big@x', { bytes: huge, reportedSize: 100 })], `<p>Body stays</p>${img('big@x')}`)]);
+
+    expect(snapshot('c1')?.bodyHtml).toContain('cid:big@x'); // not baked in as a 33 MB data URL
+    expect(snapshot('c1')?.bodyHtml).not.toContain('data:image');
+    expect(attachmentNames('c1')).toEqual(['big.png']);
+    expect(savedFiles()).toEqual([]);
+    expect(singleIds()).toEqual(['big']); // fetched once (the embedding check), its bytes reused for the save decision
+  });
+
+  it('a write that fails half way leaves no file behind, and the next attempt downloads it whole', async () => {
+    const realWrite = fs.writeFileSync.bind(fs);
+    let broken = true;
+    vi.spyOn(fs, 'writeFileSync').mockImplementation(((target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, ...rest: unknown[]) => {
+      if (broken && typeof target === 'string' && target.startsWith(ATTACH_DIR)) {
+        realWrite(target, (data as Buffer).subarray(0, 5)); // a truncated write…
+        throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' }); // …then the disk is full
+      }
+      return (realWrite as (...a: unknown[]) => void)(target, data, ...rest);
+    }) as typeof fs.writeFileSync);
+
+    const fx = msg('m1', 'c1', [file('a1', 'report.pdf')]);
+    await syncMailbox([fx]);
+
+    expect(savedFiles()).toEqual([]); // neither a truncated file nor a stray temporary one
+    expect(attachmentNames('c1')).toEqual(['report.pdf']); // the metadata is kept
+    expect(mirror('c1')).toContain('Body of c1');
+    expect(state().deltaLink).toBe(DELTA);
+
+    broken = false;
+    fx.modified = '2026-12-02T10:00:00Z'; // Graph reports the conversation again
+    deltaChanges = [fx];
+    await performSync();
+
+    expect(fs.readFileSync(path.join(ATTACH_DIR, savedDisk('report.pdf')))).toEqual(bytesOf('a1')); // whole, not truncated
+    expect(savedFiles()).toHaveLength(1);
+  });
+});
+
 describe('known limits (not changed here) and bounded retries', () => {
   it('KNOWN LIMIT (same naming as Gmail, reported not changed): two attachments with one name on one message share one file', async () => {
     // The disk name is hash(messageId) + the cleaned file name, so the second same-named attachment finds the first's file
@@ -650,7 +750,7 @@ describe('on-demand download', () => {
     expect(result.ok).toBe(false);
   });
 
-  it.each([''])('refuses to write an attachment whose content is %j and leaves nothing behind', async (junk) => {
+  it.each(['', '!!!!'])('refuses to write an attachment whose content is %j and leaves nothing behind', async (junk) => {
     await syncMailbox([msg('m1', 'c1', [file('a1', 'report.pdf', { contentBytesOverride: junk })])]);
     const target = snapshot('c1')!.attachments![0]!.savedPath;
 
@@ -658,6 +758,16 @@ describe('on-demand download', () => {
     expect(result.ok).toBe(false);
     expect(fs.existsSync(path.join(WORKDIR, target))).toBe(false);
     expect(savedFiles()).toEqual([]);
+  });
+
+  it('is not subject to the automatic limit and does not truncate', async () => {
+    const huge = Buffer.alloc(AUTO_MAX + 7, 1);
+    await syncMailbox([msg('m1', 'c1', [file('big', 'archive.zip', { bytes: huge })])]);
+    const entry = snapshot('c1')!.attachments![0]!;
+
+    expect(await sync.downloadAttachment({ messageId: 'm1', savedPath: entry.savedPath, attachmentId: 'big' })).toEqual({ ok: true });
+    expect(fs.statSync(path.join(WORKDIR, entry.savedPath)).size).toBe(AUTO_MAX + 7);
+    expect(savedFiles().filter((f) => f.endsWith('.tmp'))).toEqual([]);
   });
 });
 
@@ -766,7 +876,7 @@ describe('conversations cached while the attachment listing was failing (no pars
 
 describe('simulated corporate mailbox: first sync, restart, replay, change and recovery', () => {
   const T = (n: number) => `2026-12-01T0${n}:00:00Z`;
-  const CONVERSATIONS = ['t-plain', 't-sig', 't-docs', 't-mixed', 't-fwd', 't-broken', 't-many', 't-flaky'];
+  const CONVERSATIONS = ['t-plain', 't-sig', 't-docs', 't-mixed', 't-fwd', 't-broken', 't-many', 't-big', 't-flaky'];
   const buildAccount = (): Fx[] => [
     // t-plain: an ordinary two-message conversation
     msg('p1', 't-plain', [], '<p>Lunch on Friday?</p>', { received: T(1) }),
@@ -780,11 +890,13 @@ describe('simulated corporate mailbox: first sync, restart, replay, change and r
     // t-fwd: item and reference attachments next to a file
     msg('f1', 't-fwd', [{ kind: 'item', id: 'f1-item', name: 'Original message', contentType: 'application/octet-stream' },
       { kind: 'reference', id: 'f1-ref', name: 'Shared spec', contentType: 'text/plain' }, file('f1-doc', 'notes.docx')], '<p>FYI</p>'),
-    // t-broken: missing and empty bytes
+    // t-broken: missing, empty and malformed bytes
     msg('b1', 't-broken', [file('b1-empty', 'empty.pdf', { contentBytesOverride: '' }), file('b1-null', 'none.pdf', { contentBytesOverride: null }),
-      file('b1-ok', 'ok.pdf')], '<p>Odd attachments</p>'),
+      file('b1-junk', 'junk.pdf', { contentBytesOverride: '!!!!' }), file('b1-ok', 'ok.pdf')], '<p>Odd attachments</p>'),
     // t-many: more attachments than one listing page
     msg('y1', 't-many', Array.from({ length: 7 }, (_, n) => file(`y1-${n}`, `part-${n}.pdf`)), '<p>Seven parts</p>'),
+    // t-big: an attachment above the automatic limit next to a small one
+    msg('z1', 't-big', [file('z1-zip', 'archive.zip', { bytes: Buffer.alloc(AUTO_MAX + 1, 2) }), file('z1-txt', 'cover.txt')], '<p>Big file</p>'),
     // t-flaky: its attachment listing is failing at first
     msg('k1', 't-flaky', [file('k1-pdf', 'flaky.pdf')], '<p>Flaky listing</p>'),
   ];
@@ -811,11 +923,13 @@ describe('simulated corporate mailbox: first sync, restart, replay, change and r
     // t-sig: three signature logos embedded, none listed, none saved
     expect(snapshotMessages('t-sig').map((m) => m.attachments)).toEqual([undefined, undefined, undefined]);
     snapshotMessages('t-sig').forEach((m, i) => expect(m.bodyHtml).toContain(dataUrl(`logo${i + 1}`)));
-    // files, pagination, item/reference attachments and missing bytes
+    // files, pagination, item/reference attachments, broken bytes and the oversize attachment
     expect(attachmentNames('t-docs')).toEqual(['contract.pdf', 'terms.xlsx']);
     expect(attachmentNames('t-many')).toHaveLength(7);
     expect(attachmentNames('t-fwd')).toEqual(['Original message', 'Shared spec', 'notes.docx']);
-    expect(attachmentNames('t-broken')).toEqual(['empty.pdf', 'none.pdf', 'ok.pdf']);
+    expect(attachmentNames('t-broken')).toEqual(['empty.pdf', 'none.pdf', 'junk.pdf', 'ok.pdf']);
+    expect(attachmentNames('t-big')).toEqual(['archive.zip', 'cover.txt']);
+    expect(singleIds()).not.toContain('z1-zip'); // never requested
     // t-mixed: the screenshot is embedded, the PDF is an attachment
     expect(snapshot('t-mixed')?.bodyHtml).toContain(dataUrl('shot'));
     expect(attachmentNames('t-mixed')).toEqual(['report.pdf']);
@@ -824,7 +938,7 @@ describe('simulated corporate mailbox: first sync, restart, replay, change and r
     expect(mirror('t-flaky')).toContain('Flaky listing');
 
     expect(savedNames()).toEqual([
-      'contract.pdf', 'notes.docx', 'ok.pdf', ...Array.from({ length: 7 }, (_, n) => `part-${n}.pdf`), 'report.pdf', 'terms.xlsx',
+      'contract.pdf', 'cover.txt', 'notes.docx', 'ok.pdf', ...Array.from({ length: 7 }, (_, n) => `part-${n}.pdf`), 'report.pdf', 'terms.xlsx',
     ].sort());
     expect(listedBytes).toBe(0);
     expect(unhandled).toEqual([]);
@@ -854,10 +968,10 @@ describe('simulated corporate mailbox: first sync, restart, replay, change and r
       expect(fs.readFileSync(cachePath(c), 'utf-8'), c).toBe(before.get(c)!.snap);
     }
     expect(savedFiles()).toEqual(files);
-    // The only downloads are for attachments that never reach the disk, retried once per replay: the unusable ones of
+    // The only downloads are for attachments that never reach the disk, retried once per replay: the three unusable ones of
     // t-broken and the item/reference attachments of t-fwd (a single GET each returns no bytes; pre-existing, cheap, not
-    // changed). Nothing that was saved or embedded is requested again.
-    expect(singleIds()).toEqual(Array(2).fill(['b1-empty', 'b1-null', 'f1-item', 'f1-ref']).flat().sort());
+    // changed). The oversize file is not requested, nor is anything that was saved or embedded.
+    expect(singleIds()).toEqual(Array(2).fill(['b1-empty', 'b1-junk', 'b1-null', 'f1-item', 'f1-ref']).flat().sort());
     expect(classifyThread).toHaveBeenCalledTimes(classified);
     expect(state().deltaLink).toBe(DELTA);
     expect(unhandled).toEqual([]);
