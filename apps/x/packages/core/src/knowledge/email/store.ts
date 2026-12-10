@@ -44,7 +44,10 @@ const nhm = new NodeHtmlMarkdown();
 // previously cached snapshots (e.g. attachment / recipient parsing fixes). The
 // short-circuit in the sync backends only reuses a cache whose version matches,
 // so stale entries are transparently rebuilt on the next sync.
-export const SNAPSHOT_PARSER_VERSION = 3;
+// 4 (2026-12-10): the Outlook attachment listing no longer fails with HTTP 400. While it did, every message with an
+// attachment was cached WITHOUT its attachments and inline images, and looked fresh to this check. Nothing is rebuilt
+// eagerly: an entry is only consulted (and replaced) when its conversation is next processed.
+export const SNAPSHOT_PARSER_VERSION = 4;
 
 export type EmailProviderTag = 'gmail' | 'outlook';
 
