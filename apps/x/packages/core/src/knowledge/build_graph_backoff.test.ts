@@ -2,6 +2,11 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// Headroom (2026-12-10): the slowest case here runs in 3.9 s on an idle machine against vitest's 5 s default, so a loaded or
+// throttled container (the all-workspace run, one CPU) turned it into a spurious timeout. An explicit limit changes no
+// assertion; the cases are bounded by their own work, not by time.
+vi.setConfig({ testTimeout: 30_000 });
+
 
 // WorkDir is read at module load; set it before any import below.
 const WORKDIR = fs.mkdtempSync(path.join(os.tmpdir(), 'x-graph-backoff-test-'));
