@@ -1,0 +1,48 @@
+# syntax=docker/dockerfile:1
+#
+# Generic, UPSTREAM-EQUIVALENT headless rowboat-server image, used to validate
+# release candidates. It follows apps/x/apps/server/scripts/build-headless.mjs
+# and apps/x/REMOTE_SERVER.md (node 22, node-pty compiled for the host).
+# It is NOT the recipe of any particular production deployment: a deployment's
+# own image recipe (base image, user, mounts, entrypoint) must be verified
+# separately before a candidate is called production-equivalent.
+#
+# Build context: the source tree of ONE commit (see ops/rowboat-fix/build-rc.sh,
+# which feeds `git archive`). No credentials, no data, no .git.
+ARG NODE_IMAGE=node:22-trixie
+
+FROM ${NODE_IMAGE} AS build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential python3 git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+ENV COREPACK_HOME=/opt/corepack CI=true ELECTRON_SKIP_BINARY_DOWNLOAD=1
+RUN corepack enable && corepack prepare pnpm@10.20.0 --activate
+WORKDIR /src
+COPY . .
+# Supported order (AGENTS.md): harbor first (apps/x links into it), then x.
+RUN cd apps/harbor && pnpm install --frozen-lockfile && pnpm -r build
+RUN cd apps/x && pnpm install --frozen-lockfile
+RUN cd apps/x && npm run shared && npm run spaces-client && npm run core && npm run server
+RUN cd apps/x/apps/server && npm run build:headless \
+ && cd dist-headless && npm install --omit=dev
+
+FROM ${NODE_IMAGE}-slim AS runtime
+ARG GIT_SHA=unknown
+ARG UPSTREAM_BASE=unknown
+LABEL org.opencontainers.image.title="rowboat-headless (patched candidate)" \
+      org.opencontainers.image.source="https://github.com/ckoklas/rowboat-mail-fix" \
+      org.opencontainers.image.revision="${GIT_SHA}" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      io.rowboat-fix.upstream-base="${UPSTREAM_BASE}"
+RUN useradd --create-home --uid 10001 rowboat
+COPY --from=build --chown=rowboat:rowboat /src/apps/x/apps/server/dist-headless /opt/rowboat-server
+ENV NODE_ENV=production \
+    ROWBOAT_WORKDIR=/home/rowboat/.rowboat \
+    ROWBOAT_SERVER_PORT=3220
+USER rowboat
+WORKDIR /opt/rowboat-server
+VOLUME ["/home/rowboat/.rowboat"]
+# /health is unauthenticated by design (apps/x/apps/server/src/server.ts).
+HEALTHCHECK --interval=10s --timeout=5s --start-period=60s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.ROWBOAT_SERVER_PORT||3220)+'/health').then(r=>r.json()).then(j=>process.exit(j.ok?0:1)).catch(()=>process.exit(1))"
+CMD ["node", "rowboat-server.cjs"]
