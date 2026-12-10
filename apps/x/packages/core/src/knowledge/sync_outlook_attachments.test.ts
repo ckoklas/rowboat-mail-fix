@@ -55,6 +55,8 @@ const STATE_FILE = path.join(WORKDIR, 'outlook_sync', 'sync_state.json');
 const ATTACH_DIR = path.join(SYNC_DIR, 'attachments');
 /** Mirrors AUTO_ATTACHMENT_MAX_BYTES in sync_outlook.ts: the largest attachment the background sync fetches by itself. */
 const AUTO_MAX = 25 * 1024 * 1024;
+/** Mirrors INLINE_EMBED_MAX_BYTES in sync_outlook.ts: the largest inline image baked into the HTML body. */
+const EMBED_MAX = 2 * 1024 * 1024;
 
 // --- Synthetic Graph ---------------------------------------------------------------------------------
 
@@ -525,6 +527,93 @@ describe('an inline image is excluded from the attachment list only when it was 
     await syncMailbox([msg('m1', 'c1', [inlineImage('i1', 'logo1')], img('logo1'))]);
 
     expect(singleIds()).toEqual(['i1', 'i1']); // the embedding attempt and the save attempt
+  });
+});
+
+describe('inline images above the embedding limit (2 MiB) stay attachments', () => {
+  const html = `<p>Body stays</p>${img('big@x')}`;
+  const isEmbedded = (conv: string, bytes: Buffer) => !!snapshot(conv)?.bodyHtml?.includes(`data:image/png;base64,${bytes.toString('base64')}`);
+
+  it('an image exactly at the limit is embedded', async () => {
+    const edge = Buffer.alloc(EMBED_MAX, 1);
+    await syncMailbox([msg('m1', 'c1', [inlineImage('big', 'big@x', { bytes: edge })], html)]);
+
+    expect(isEmbedded('c1', edge)).toBe(true);
+    expect(snapshot('c1')?.attachments).toBeUndefined();
+    expect(savedFiles()).toEqual([]);
+  });
+
+  it.each([
+    ['inline-only message', false],
+    ['message that also has a file', true],
+  ])('one byte over the limit, %s: not embedded, listed with its metadata, one request, saved like any attachment', async (_kind, withReport) => {
+    const big = Buffer.alloc(EMBED_MAX + 1, 2);
+    const atts = [...(withReport ? [file('a1', 'report.pdf')] : []), inlineImage('big', 'big@x', { bytes: big })];
+    await syncMailbox([msg('m1', 'c1', atts, html)]);
+
+    const m = snapshot('c1');
+    expect(m?.bodyHtml).toContain('Body stays');
+    expect(m?.bodyHtml).toContain('cid:big@x'); // the reference is left as it was
+    expect(m?.bodyHtml).not.toContain('data:image');
+    expect(m?.bodyHtml?.length).toBeLessThan(1000); // the 2 MiB image is not in the cached body
+    const entry = m?.attachments?.find((a) => a.filename === 'big.png');
+    expect(entry).toMatchObject({ mimeType: 'image/png', sizeBytes: EMBED_MAX + 1, messageId: 'm1', attachmentId: 'big' });
+    expect(singleIds()).toEqual([...(withReport ? ['a1'] : []), 'big']); // skipped by the embedding pass on its listed size, fetched once by the save pass
+    expect(fs.readFileSync(path.join(WORKDIR, entry!.savedPath))).toEqual(big); // within the 25 MiB download limit: saved whole
+  });
+
+  it('is available for explicit retrieval when its file is gone', async () => {
+    const big = Buffer.alloc(EMBED_MAX + 1, 3);
+    await syncMailbox([msg('m1', 'c1', [inlineImage('big', 'big@x', { bytes: big })], html)]);
+    const entry = snapshot('c1')!.attachments![0]!;
+    fs.rmSync(path.join(WORKDIR, entry.savedPath));
+
+    expect(await sync.downloadAttachment({ messageId: 'm1', savedPath: entry.savedPath, attachmentId: 'big' })).toEqual({ ok: true });
+    expect(fs.readFileSync(path.join(WORKDIR, entry.savedPath))).toEqual(big);
+  });
+
+  it('a size the listing under-reports is caught by the real length: fetched once, not embedded, saved from that response', async () => {
+    const big = Buffer.alloc(EMBED_MAX + 1, 4);
+    await syncMailbox([msg('m1', 'c1', [inlineImage('big', 'big@x', { bytes: big, reportedSize: 100 })], html)]);
+
+    expect(snapshot('c1')?.bodyHtml).not.toContain('data:image');
+    expect(snapshot('c1')?.bodyHtml).toContain('cid:big@x');
+    expect(attachmentNames('c1')).toEqual(['big.png']);
+    expect(singleIds()).toEqual(['big']); // the embedding pass fetched it; the save pass reused those bytes
+    expect(fs.readFileSync(path.join(ATTACH_DIR, savedDisk('big.png')))).toEqual(big);
+  });
+
+  it('a small image and a large one on one message: the small one is embedded, the large one is listed', async () => {
+    const big = Buffer.alloc(EMBED_MAX + 1, 5);
+    await syncMailbox([msg('m1', 'c1', [inlineImage('small', 'small@x'), inlineImage('big', 'big@x', { bytes: big })], `<p>Hi</p>${img('small@x')}${img('big@x')}`)]);
+
+    expect(snapshot('c1')?.bodyHtml).toContain(dataUrl('small'));
+    expect(snapshot('c1')?.bodyHtml).toContain('cid:big@x');
+    expect(attachmentNames('c1')).toEqual(['big.png']);
+  });
+
+  it('a search (which downloads nothing) does not fetch an image that is too large to embed, and still lists it', async () => {
+    mailbox = [msg('m1', 'c1', [inlineImage('small', 'small@x'), inlineImage('big', 'big@x', { bytes: Buffer.alloc(EMBED_MAX + 1, 7) })],
+      `<p>quarterly</p>${img('small@x')}${img('big@x')}`)];
+
+    const result = await sync.searchThreads('quarterly');
+
+    expect(result.error).toBeUndefined();
+    const m = result.threads[0]?.messages[0];
+    expect(m?.bodyHtml).toContain(dataUrl('small'));
+    expect(m?.bodyHtml).toContain('cid:big@x');
+    expect(m?.attachments?.map((a) => a.filename)).toEqual(['big.png']);
+    expect(singleIds()).toEqual(['small']); // the large image costs no request on this path
+    expect(savedFiles()).toEqual([]);
+  });
+
+  it('the limit only applies to embedding: the download limit is unchanged for the same image above 25 MiB', async () => {
+    const huge = Buffer.alloc(AUTO_MAX + 1, 6);
+    await syncMailbox([msg('m1', 'c1', [inlineImage('big', 'big@x', { bytes: huge })], html)]);
+
+    expect(singleIds()).toEqual([]); // not fetched for embedding, and above the download limit as well
+    expect(attachmentNames('c1')).toEqual(['big.png']);
+    expect(savedFiles()).toEqual([]);
   });
 });
 
