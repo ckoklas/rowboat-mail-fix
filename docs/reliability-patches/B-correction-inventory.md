@@ -134,10 +134,11 @@ upstream mechanism. What an owner could drop at a known cost is listed in the
 "optional" rows above and in [G](G-patch-retirement.md).
 
 ## 6. `fix/outlook-attachment-metadata` (independent; starts from `deployment/stable` `67c40b36`, 2026-12-10)
-- **Production**: `sync_outlook.ts` (+29 / −7) and `email/store.ts` (+4 / −1: the parser version and its
-  comment). No new production file, dependency, state field or protected-path change. Tests: one new file,
-  `sync_outlook_attachments.test.ts`. Tooling: `ops/rowboat-fix/diagnostics/graph-attachment-probe.mjs`
-  with its offline test (prepared, not run: [H](H-controlled-live-diagnostics.md) §3).
+- **Production**: one file, `sync_outlook.ts` (+89 / −20 against the base; 50 added and 18 removed code-only lines).
+  `email/store.ts` is **not** touched (an earlier commit bumped the shared parser version; it was reverted, see
+  below). No new production file, dependency, state field, schema or protected-path change. Tests: one new file,
+  `sync_outlook_attachments.test.ts`. Tooling: `ops/rowboat-fix/diagnostics/graph-attachment-probe.mjs` with its
+  offline test (prepared, not run: [H](H-controlled-live-diagnostics.md) §3).
 - **Defect**: [A](A-root-cause-and-upstream-assessment.md) §5. `contentId` was selected on a collection of the
   base `attachment` type, which does not define it.
 - **Graph query** (decided on the documentation; no live request was authorized):
@@ -147,45 +148,80 @@ upstream mechanism. What an owner could drop at a known cost is listed in the
   | List base-type properties only; read `contentId` from the single-attachment response | **chosen**. Documented: the single GET returns `contentId` and `contentBytes` for a file attachment (`attachment-get`), and a base-property `$select` is shown on the single GET (`outlook-large-attachments`). Not documented: a `$select` on the *collection* beyond "OData query parameters are supported", and `@odata.nextLink` paging there. The probe's requests 2 and 4 settle both. |
   | Drop `$select`, or `$expand`, or fetch the MIME message | rejected: the list would return every `contentBytes`; `$expand=attachments($select=…)` is reported to ignore the select; MIME carries all bytes |
 - **Behavior**: the list is `$select=id,name,contentType,size,isInline`. `contentId` is read only for an `isInline`
-  image attachment of a message whose HTML body has an `<img src="cid:…">` reference, from the same single-attachment
-  GET that returns the bytes: one request per such image. (The original design fetched only images that the list
-  said had a content id; an inline image with no content id now costs one extra request.) Ordinary attachments, the
-  Markdown mirror links, the on-demand download, and the "email body survives an attachment failure" behavior are
-  unchanged. If the download of an inline image fails, the image is now listed as an ordinary attachment instead of
-  disappearing (its `cid` is unknown).
-- **Snapshot version 3 → 4** (own commit, revertible on its own). The cache check is the only reader of the
-  version, and it runs only when a conversation is processed, so the bump does nothing eagerly: no
-  synchronization, no cursor change, no download. It makes a conversation that is visited again rebuild its
-  snapshot, which re-classifies it (one AI call). Two consequences to know: the version constant is **shared with
-  Gmail** (Gmail is not connected here; if it were, every cached thread would rebuild and re-classify on its next
-  visit), and any **full Outlook resynchronization** (delta re-initialization, a gap of more than 7 days) now
-  re-classifies every unchanged conversation in its window instead of none: at most the ~189 mirrored conversations.
-  The **search index** (`readSearchSnapshot`) is not version-checked, so entries written while the listing failed
-  stay as they are.
-- **Messages already synced without attachments**: a conversation that changes (a reply, or a read/flag flip
-  moves `lastModifiedDateTime`) is rebuilt on its next delta and gains its attachments and links; the mirror
-  then changes once, so the graph builder re-reads that one file. Unchanged old conversations stay as they are.
-  The upper bound of any deliberate revisit is the ~189 mirrored conversations (≤189 listings, one download per
-  non-inline attachment, ≤189 classifications, at most one graph-builder run per conversation whose mirror gains
-  links); how many actually have attachments is not known locally. Not implemented, needs an owner decision: a
-  bounded, resumable backfill that re-queues affected conversations through the existing `pending_conversations`
-  store (persisted, 5 attempts, 10 per cycle, no cursor change).
+  image attachment (of 25 MiB or less by its listed size) of a message whose HTML body contains `src="cid:…"`, from the
+  same single-attachment GET that returns the bytes: one request per such image. Ordinary attachments, the Markdown
+  mirror links, and the "email body survives an attachment failure" behavior are unchanged; the on-demand download
+  differs only as the safeguards below say (atomic write, nothing written for empty content).
+- **Inline-only messages** (2026-12-10). Graph's `hasAttachments` does not count inline attachments, so a message
+  whose only attachments are inline images reports `false`, and the snapshot parser, which gated on that flag,
+  never looked at it: its `cid:` references stayed. The parser now also looks at a message whose HTML contains
+  `src="cid:…"` (the same test that already decides whether to resolve inline images; Gmail uses it too). A
+  message with neither signal still costs **no** attachment request, and a message whose `cid:` has no attachment on
+  it costs one listing and no download. The mirror writer keeps its `hasAttachments` gate: it skips inline parts
+  anyway. The cost of correctness: every message of a reply chain that carries an inline signature logo now costs
+  one listing and one image download when its conversation is processed (this is what the Gmail path already does
+  for every message). Residual gap, not detectable without a request per ordinary message: an `isInline`
+  attachment that the HTML does not reference, on a message with `hasAttachments: false`.
+- **Embedded means embedded** (2026-12-10). An inline image is left out of the attachment list only when it was
+  actually baked into the HTML: its content id is referenced by the body **and** its bytes decode to something. An
+  image whose download fails, whose bytes are missing, empty or undecodable, or that is over the automatic limit
+  (below) stays in the list and is available on demand; the body is untouched. Bytes already fetched for the
+  embedding check are reused for saving the file, so one image costs one request, not two.
+- **Safeguards for automatic downloads** (2026-12-10). Fixing the listing starts attachment downloading in
+  production for the first time, so the background sync is bounded, with the smallest change that does it:
+  | Concern | Reviewed | Now |
+  |---|---|---|
+  | Memory, large files, disk | a download holds the base64 JSON, its string and the decoded buffer together; Exchange Online lets an administrator raise a message to 150 MB, Gmail's provider limit is 25 MB (which already bounds the Gmail path) | `AUTO_ATTACHMENT_MAX_BYTES` = 25 MiB: bigger attachments stay in the snapshot as metadata and are fetched on demand; the on-demand download is not limited. The listing's `size` avoids the request; the real decoded length is enforced too |
+  | Reported sizes | Graph's `size` has been reported to differ from the real length | `size` is advisory (shown as reported, used only to skip a request); nothing is rejected for a mismatch; the decoded length decides |
+  | Incomplete writes | every caller treats "the file exists" as "complete"; a full disk or a crash left a truncated file under the final name for good | write to a temporary name, then rename (the pattern of `writeEmailMarkdownIfChanged`); the temporary file is removed on failure |
+  | Empty or undecodable bytes | an empty or junk response was written (or skipped) inconsistently | nothing is written when the content is missing, empty or decodes to zero bytes |
+  | Repeated failed downloads | bounded: a failing attachment costs one request per processing of its conversation in the mirror pass and one in the snapshot pass; an unchanged replay costs one (the snapshot is cached) | unchanged; no ledger |
+  | Duplicate names | two attachments with one name on one message share one file (the first one's bytes); same naming as Gmail | **reported, not changed**: a fix changes the naming of both providers and the on-demand lookup. Option if approved: suffix the second and later same-named attachments of a message with a short hash of their position |
+  | Cumulative disk use, cleanup, quotas | nothing evicts or limits the attachment folder (same as Gmail) | **reported, not built** (it would be a cache-management subsystem); existing files are never deleted |
+- **Snapshot parser version: not bumped.** An earlier commit raised `SNAPSHOT_PARSER_VERSION` from 3 to 4 so that
+  conversations cached while the listing failed would rebuild on their next visit; it was reverted by an ordinary
+  commit. The constant is **shared with Gmail**, so the bump would have invalidated every cached snapshot of both
+  providers and made each re-run the AI classification on its next visit, and any full Outlook resynchronization
+  would have re-classified every unchanged conversation. It is not needed for correctness: new and changed
+  conversations are right from the first run.
+- **Messages already synced without attachments** (nothing is forced; nothing is reset): the cached snapshot of
+  a conversation is reused while Graph reports no change to it (same `lastModifiedDateTime` of every message, same
+  parser version). When Graph reports a change (a new reply, or a read, flag or move change, which moves
+  `lastModifiedDateTime`), the conversation is rebuilt on its next delta: its snapshot gains attachments and inline
+  images, its mirror gains the links (the mirror writer has no cache: it also repairs on any replay of the
+  conversation), and it is classified once, as any changed conversation is. Search does not repair them: it serves
+  the cached inbox snapshot. Old conversations nobody touches stay without attachments in the snapshot until they
+  change; the attachment remains in Outlook itself. A bounded, resumable backfill (re-queueing affected conversations
+  through the existing `pending_conversations` store: persisted, 5 attempts, 10 per cycle, no cursor change) is
+  possible but is **not implemented**: it would be an owner decision, bounded by the number of mirrored
+  conversations (one listing, one download per non-inline attachment and one classification each).
 - **Known limits, all pre-existing and not changed here** (each was probed against the code during review):
-  - Graph's `hasAttachments` does not count inline attachments, so a message whose only attachments are inline
-    images is never examined and its `cid:` references stay. Inline images are restored only in messages that also
-    carry a real attachment. Widening the gate (for example also on `src="cid:"`) is a separate, owner-approved
-    change; a test pins the current behavior.
   - A listing that fails transiently (429, 5xx) is swallowed and the snapshot is cached without attachments as if
     fresh; the mirror heals at the next visit of the conversation, the snapshot at its next change.
   - Item and reference attachments are listed in the snapshot with a path that is never written (they have no
     bytes), and each pass spends one request per such attachment on a download that returns nothing.
-  - Attachments with the same file name on one message share one file on disk (the first one's bytes).
+  - An attachment with a zero-length body is retried on each processing (there is nothing to save, so nothing to
+    find on disk).
+  - Content-id matching is an unanchored `cid:<id>` substring test (also in the Gmail path): if one content id is a
+    prefix of another and the HTML refers only to the longer one, both images count as embedded and the shorter
+    one's bytes corrupt the longer reference. Outlook content ids carry a long unique suffix, so this is unlikely.
+  - An inline image is embedded up to the same 25 MiB as the download limit, as a data URL (about 33 MB of JSON) in the
+    cached snapshot, with no total per message; Gmail does the same. A separate, smaller embedding limit is an option
+    for the owner.
+  - A process kill between writing the temporary file and renaming it leaves `<name>.<pid>.tmp` in the attachment
+    folder; nothing sweeps it (it is not read by anything). The Gmail path still writes in place into the same folder.
+  - The search path (`searchThreads`) parses every conversation it has no cached snapshot for, without saving
+    attachments: each message with a `cid:` reference costs one listing and one download per inline image there too, and the
+    bytes are not kept.
 - **What deploying this activates**: attachment downloading has never run in production, because every listing
-  returned 400. After it, each message with a real attachment has its attachments downloaded in full into
-  `gmail_sync/attachments/` when its conversation is processed. There is no size cap and the base64 body is held
-  in memory (Graph allows attachments of up to 150 MB), so disk use grows with attachment volume and one very
-  large attachment can pressure the 3 GiB container. A cap is possible without a new request (the listing already
-  returns `size`) but it is a policy choice, not made here.
+  returned 400. After it, each message with a real attachment (and each inline image that a message refers to) is
+  fetched when its conversation is processed: files up to 25 MiB are saved into `gmail_sync/attachments/` and
+  listed in the Markdown mirror; the knowledge graph then sees the new mirror lines. Disk use grows with attachment
+  volume and is not evicted.
 - **Not changed**: no document extraction from attachments (the knowledge graph still reads the Markdown mirror
-  only); the delta cursor; the classifier.
-- **Conflict risk**: low (two hunks in `sync_outlook.ts`).
+  only); the delta cursor; the classifier; Gmail.
+- **Conflict risk**: low to moderate. Upstream has not touched `sync_outlook.ts` since 2026-10-13; the open PR #1313
+  edits `sync_outlook.ts` too (the mirror and classification-stamp call sites). The hunks here are in
+  `listAttachmentMetadata`/`saveAttachmentToDisk`, `parseConversationSnapshot` (the attachment block) and
+  `downloadAttachment`; PR #1313's two hunks in that file are the import list and one line of `processConversation`
+  (checked 2026-12-10), so they do not overlap. Retirement and revert: [G](G-patch-retirement.md).

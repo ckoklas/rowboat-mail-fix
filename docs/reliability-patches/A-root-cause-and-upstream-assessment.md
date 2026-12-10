@@ -70,12 +70,20 @@ base; "suspected" means consistent with the evidence but not established.
 - Effect: the mirror writer, the snapshot builder and on-demand download all
   catch the failure, so no email body was lost, but no attachment was saved or
   linked from the mirror, no inline image was inlined (in a message that also has
-  a real attachment, see [B](B-correction-inventory.md) §6), and the snapshot was
-  cached without its attachments (and looked fresh to the parser-version check).
+  a real attachment), and the snapshot was cached without its attachments (and
+  looked fresh to the parser-version check). Two further limits became visible
+  once the listing was fixed, and are corrected on the same branch
+  ([B](B-correction-inventory.md) §6): an inline-only message (Graph's
+  `hasAttachments` is `false` for it) was never examined, and an inline image
+  whose download failed was left out of the attachment list as if it had been
+  embedded. Because the fix starts attachment downloading for the first time,
+  the background download is also bounded (size limit, atomic write).
 - No test reached it: every existing Outlook fixture sets `hasAttachments: false`.
-- Reproduction: `sync_outlook_attachments.test.ts`, whose Graph emulator applies
-  the documented base-type rule; 17 of its 23 attachment tests fail on the
-  unfixed code (18 of 25 with the two snapshot-version tests). The correction and its Graph-query decision are in
+- Reproduction: `sync_outlook_attachments.test.ts` (61 tests). Its synthetic
+  mailbox sits at the HTTP boundary, so the real Graph client, sync, mirror,
+  snapshot and download code run, and its Graph emulator applies the documented
+  base-type rule: 51 of the 61 fail on the unfixed code (the ten that pass assert that
+  ordinary messages cost no request or that a failed listing does not cost the conversation). The correction and its Graph-query decision are in
   [B](B-correction-inventory.md) §6.
 - Upstream: no fix, issue or PR (see the table below).
 

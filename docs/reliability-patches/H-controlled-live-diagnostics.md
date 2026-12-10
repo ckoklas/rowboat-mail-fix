@@ -79,6 +79,10 @@ Script: `ops/rowboat-fix/diagnostics/graph-attachment-probe.mjs` (offline test: 
   | 2 | 200; each item has `@odata.type`; no `contentBytes`, no `contentId`; item and reference attachments listed | 4xx: the base-only select is wrong, do not deploy |
   | 3 | unknown: 200 with `contentId` on file attachments (a one-request alternative becomes viable) or 400 (ruled out) | either result keeps the correction as it is |
   | 4 | 200 and no `contentBytes` | 4xx: the single-attachment endpoint does not take the projection; no code change needed (the code does not project it) |
+- **Simulation is not this check.** `sync_outlook_attachments.test.ts` drives the real sync against a simulated Graph
+  built from the documentation. It proves the code behaves correctly for the documented shapes; it cannot show what
+  the live service returns. Nothing in the simulation replaces the probe, and the probe stays prepared and unexecuted
+  until it is separately authorized.
 - **Not established by this probe** (the four-request, no-bytes limit): that the *unprojected* single-attachment GET,
   which the correction uses to read an inline image's `contentId` and to download bytes, returns `contentId`. The
   documentation says it does (`attachment-get`, example 1); it was not observed. Checking it needs one request that
