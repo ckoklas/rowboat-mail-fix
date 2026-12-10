@@ -159,13 +159,24 @@ export interface Classification {
 const CLASSIFIER_SCOPE = 'email_classifier';
 let classifierFailuresInRow = 0;
 
-function buildClassificationSchema(labelIds: string[]) {
+// 2026-12-09: strict structured outputs (OpenAI Responses / Codex) require EVERY property to be listed in
+// `required`, with optional values expressed as nullable (OpenAI structured-outputs guide). An
+// `.optional()` field is sent as non-required, which that mode does not accept. So `summary` and
+// `draftResponse` are required-and-nullable on the wire. The preprocess maps an OMITTED key to null so a
+// provider that does not enforce the schema on the wire (OpenAI-compatible JSON mode, local models) and
+// leaves the field out still validates, exactly as before; a wrong type is still rejected. Each field's wire
+// schema equals a plain `.nullable()`'s apart from the description (classify_thread_schema.test.ts compares
+// them per provider, so a zod/AI SDK upgrade that changed the pipe's serialization fails there).
+const nullableText = (description: string) =>
+    z.preprocess((v) => v ?? null, z.string().nullable().describe(description));
+
+export function buildClassificationSchema(labelIds: string[]) {
     return z.object({
         importance: z.enum(['important', 'other']).describe('important = real correspondence, action-required, or content worth referencing later. other = newsletters, marketing, automated notifications, transactional receipts, cold outreach.'),
         category: z.enum(labelIds as [string, ...string[]]).describe('Which category label fits this email best — definitions are in the system prompt. When a user-defined label and a built-in both fit, prefer the user-defined one.'),
         knowledge: z.enum(['extract', 'skip']).describe('Whether this thread contains durable facts worth adding to the user\'s knowledge base about their people, companies, and projects. extract = real relationships (investor, customer, prospect, partner, vendor, team, advisor, press, personal) or substantive topics (deals, contracts, hiring, fundraising, support, incidents, real meetings, intros). skip = noise with no durable facts: marketing, newsletters, automated notifications, receipts, social/forum digests, cold outreach from strangers, job applicants and recruiters.'),
-        summary: z.string().optional().describe('One or two sentences capturing what the thread is about and any implied action. Required when importance is important. Omit when other.'),
-        draftResponse: z.string().optional().describe('A complete draft reply the user can send as-is or edit. Plain text with real line breaks (\\n): greeting on its own line, a blank line between paragraphs, and the sign-off on its own line(s) — e.g. "Hi Tyrone,\\n\\nThanks for the follow-up.\\n\\nBest,\\nJohn". If a sign-off name is included, use only the user\'s first name. Required when importance is important AND the thread implies a response is wanted. Omit when other, or when no response is appropriate (e.g. an FYI from a colleague that does not need a reply).'),
+        summary: nullableText('One or two sentences capturing what the thread is about and any implied action. Required when importance is important. Use null when other.'),
+        draftResponse: nullableText('A complete draft reply the user can send as-is or edit. Plain text with real line breaks (\\n): greeting on its own line, a blank line between paragraphs, and the sign-off on its own line(s) — e.g. "Hi Tyrone,\\n\\nThanks for the follow-up.\\n\\nBest,\\nJohn". If a sign-off name is included, use only the user\'s first name. Required when importance is important AND the thread implies a response is wanted. Use null when other, or when no response is appropriate (e.g. an FYI from a colleague that does not need a reply).'),
     });
 }
 
@@ -205,7 +216,7 @@ Importance and knowledge are independent judgments. A board member's long FYI ma
 
 # Summary (important only)
 
-When the thread is important, write a 1-2 sentence summary that captures the gist and any action implied. Omit when "other".
+When the thread is important, write a 1-2 sentence summary that captures the gist and any action implied. Use null for the summary when "other".
 
 # Draft response (important only)
 
@@ -232,7 +243,7 @@ For scheduling-related threads (where the sender proposes meeting times, asks fo
 
 Use the same timezone the user appears to operate in (inferable from their previous messages or calendar events).
 
-Omit the draft when:
+Use null for draftResponse when:
 - importance is "other"
 - the thread is purely informational and doesn't ask for a reply
 - the latest message is from the user (they already replied; no draft needed)
@@ -351,7 +362,7 @@ export async function classifyThread(
         const basePrompt = `${SYSTEM_PROMPT_HEAD}\n\n${buildCategorySection(labels)}\n\n${SYSTEM_PROMPT_TAIL}`;
 
         let systemPrompt = options.skipDraft
-            ? `${basePrompt}\n\n# Skip the draft\n\nThe user already has their own draft in progress for this thread — DO NOT generate a draftResponse. Always omit the draftResponse field.`
+            ? `${basePrompt}\n\n# Skip the draft\n\nThe user already has their own draft in progress for this thread — DO NOT generate a draftResponse. Always set draftResponse to null.`
             : basePrompt;
 
         // The user's learned preferences override the generic criteria —
