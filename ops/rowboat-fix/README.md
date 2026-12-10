@@ -18,6 +18,9 @@ Generic, portable tooling (no credentials, no production data). See
 | `scenarios/scenario-c.*` | real process-kill restart of the built core during delta initialization |
 | `scenarios/scenario-i.sh` | every existing suite in both workspaces (run it through the wrapper: `GATE_STEPS_FILE=scenarios/scenario-i.sh ./full-gate.sh …`) |
 | `scenarios/rollback_consume.test.ts` | run on the UNMODIFIED base against state written by the candidate |
+| `scenarios/harbor-compat.sh`, `scenarios/harbor-compat-probe.mjs` | can THIS tree's core read an older Harbor? Starts Harbors built from other trees (dev mode, in memory, offline), walks every seedable GET route of the new protocol and validates each answer with the new contract schemas, as `SpacesClient` does; classifies each route same / absent / BREAKING |
+| `scenarios/protocol-contract-diff.mjs` | the same question read statically for EVERY route (any method) and the live event frames: old versus new protocol schemas, classified by direction |
+| `test-harbor-compat.sh` | docker-free controls for the probe's classifier |
 | `scenarios/metrics/` | identical harness for base-vs-candidate invocation counts |
 
 Run the scripts from this directory. Never run global `docker * prune`.
