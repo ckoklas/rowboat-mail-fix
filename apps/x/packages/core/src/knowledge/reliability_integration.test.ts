@@ -3,6 +3,11 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// Headroom (2026-12-10): the slowest case here runs in 2.6 s on an idle machine against vitest's 5 s default, so a loaded or
+// throttled container (the all-workspace run, one CPU) turned it into a spurious timeout. An explicit limit changes no
+// assertion; the cases are bounded by their own work, not by time.
+vi.setConfig({ testTimeout: 30_000 });
+
 
 // Integration scenarios for the reliability corrections (2026-12-09): the
 // Outlook sync (mirror idempotency + resumable delta init) feeding the graph

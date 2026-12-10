@@ -2,6 +2,11 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// Headroom (2026-12-10): the slowest case here runs in 4.7 s on an idle machine against vitest's 5 s default, so a loaded or
+// throttled container (the all-workspace run, one CPU) turned it into a spurious timeout. An explicit limit changes no
+// assertion; the cases are bounded by their own work, not by time.
+vi.setConfig({ testTimeout: 30_000 });
+
 
 // Scalability of Outlook delta initialization over SYNTHETIC large mailboxes.
 // Pages are generated on demand (100 ids each) and never retained, so the
