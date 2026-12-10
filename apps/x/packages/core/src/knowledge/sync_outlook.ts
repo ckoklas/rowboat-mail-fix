@@ -312,9 +312,10 @@ async function fetchAttachmentBytes(messageId: string, attachmentId: string): Pr
 /**
  * Largest attachment the background sync fetches by itself (2026-12-10). The attachment listing used to fail for every
  * message, so no attachment was ever downloaded in production; fixing it starts automatic downloads for the first time.
- * Gmail's provider limit (25 MB) already bounds the Gmail path; Exchange Online lets an administrator raise a message to
- * 150 MB, and a download holds the base64 JSON, its string and the decoded buffer in memory at once. Bigger files stay
- * in the snapshot as metadata and are fetched on demand (downloadAttachment is not limited).
+ * Exchange Online lets an administrator raise a message to 150 MB, and a download holds the base64 JSON, its string and
+ * the decoded buffer in memory at once. Bigger files stay in the snapshot as metadata and are fetched on demand
+ * (downloadAttachment is not limited). The limit is applied to the listed size and to the decoded length: graphFetch has
+ * already read and parsed the whole response by then, so it does not bound the response itself. It does not apply to Gmail.
  */
 const AUTO_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
 
