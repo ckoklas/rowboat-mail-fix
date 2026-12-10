@@ -253,6 +253,35 @@ function attachmentDiskName(messageId: string, name: string): string {
 }
 
 /**
+ * Disk name of every attachment of one message, by attachment id (2026-12-10). A name that is unique within the message
+ * is exactly attachmentDiskName, so every existing path stays valid. Two attachments of one message with the same name
+ * used to share one file: the first download won and each `existsSync` check then served its bytes for the other
+ * attachment. Every member of such a group now gets a suffix derived from its own attachment id; none keeps the plain
+ * name, so the result does not depend on the order Graph lists them in. Names are compared case-insensitively and
+ * Unicode-normalised, which also keeps a case-insensitive filesystem (macOS, Windows) from merging "Report.pdf" and
+ * "report.PDF". The ids are Graph's own; no new persistent field is involved.
+ */
+function attachmentDiskNames(messageId: string, attachments: GraphAttachment[]): Map<string, string> {
+    const groups = new Map<string, Array<{ id: string; plain: string }>>();
+    for (const att of attachments) {
+        if (!att.id || !att.name) continue;
+        const plain = attachmentDiskName(messageId, att.name);
+        const key = plain.normalize('NFC').toLowerCase();
+        groups.set(key, [...(groups.get(key) ?? []), { id: att.id, plain }]);
+    }
+    const names = new Map<string, string>();
+    for (const group of groups.values()) {
+        // Distinct ids, not entries: an id listed twice (a repeated page) is still one attachment and keeps its plain name.
+        const shared = new Set(group.map((member) => member.id)).size > 1;
+        for (const { id, plain } of group) {
+            const ext = path.extname(plain);
+            names.set(id, shared ? `${plain.slice(0, plain.length - ext.length)}_${shortHash(id)}${ext}` : plain);
+        }
+    }
+    return names;
+}
+
+/**
  * Base-type properties only (2026-12-10). `contentId` is defined on the derived fileAttachment type, not on
  * microsoft.graph.attachment, so selecting it on this collection is rejected with HTTP 400 ("Could not find a
  * property named 'contentId' on type 'microsoft.graph.attachment'") and every message with an attachment lost its
@@ -314,9 +343,8 @@ function writeAttachmentFile(filePath: string, bytes: Buffer): void {
     }
 }
 
-async function saveAttachmentToDisk(messageId: string, att: GraphAttachment): Promise<string | null> {
-    if (!att.id || !att.name) return null;
-    const diskName = attachmentDiskName(messageId, att.name);
+async function saveAttachmentToDisk(messageId: string, att: GraphAttachment, diskName: string | undefined): Promise<string | null> {
+    if (!att.id || !att.name || !diskName) return null;
     const filePath = path.join(ATTACHMENTS_DIR, diskName);
     if (fs.existsSync(filePath)) return diskName;
     if (exceedsAutoLimit(att.size)) {
@@ -406,6 +434,8 @@ async function parseConversationSnapshot(
         if ((msg.hasAttachments || hasCidImages) && msg.id) {
             try {
                 const metadata = await listAttachmentMetadata(msg.id);
+                // Names come from the whole listing, so an embedded image cannot change where another attachment is saved.
+                const diskNames = attachmentDiskNames(msg.id, metadata);
 
                 // The cid checks below must run against the pre-inlining HTML —
                 // once inlineCidImages rewrites `cid:` refs to data: URIs there
@@ -446,14 +476,15 @@ async function parseConversationSnapshot(
                 for (const att of metadata) {
                     if (!att.id || !att.name) continue;
                     if (embedded.has(att.id)) continue;
+                    const diskName = diskNames.get(att.id);
                     if (opts.downloadAttachments) {
-                        await saveAttachmentToDisk(msg.id, att);
+                        await saveAttachmentToDisk(msg.id, att, diskName);
                     }
                     attachments.push({
                         filename: att.name,
                         mimeType: att.contentType ?? undefined,
                         sizeBytes: typeof att.size === 'number' ? att.size : undefined,
-                        savedPath: `gmail_sync/attachments/${attachmentDiskName(msg.id, att.name)}`,
+                        savedPath: `gmail_sync/attachments/${diskName}`,
                         messageId: msg.id,
                         attachmentId: att.id,
                     });
@@ -683,10 +714,11 @@ async function processConversation(conversationId: string): Promise<SyncedThread
             if (msg.hasAttachments && msg.id) {
                 try {
                     const metadata = await listAttachmentMetadata(msg.id);
+                    const diskNames = attachmentDiskNames(msg.id, metadata);
                     let attachmentsFound = false;
                     for (const att of metadata) {
                         if (att.isInline) continue;
-                        const savedName = await saveAttachmentToDisk(msg.id, att);
+                        const savedName = await saveAttachmentToDisk(msg.id, att, att.id ? diskNames.get(att.id) : undefined);
                         if (savedName) {
                             if (!attachmentsFound) {
                                 mdContent += '**Attachments:**\n';
@@ -1786,7 +1818,9 @@ export async function markThreadRead(threadId: string, read: boolean = true): Pr
  * Ensure an attachment referenced by a snapshot exists on disk, downloading it
  * on demand. Tries the stored attachment id first, falling back to matching by
  * the derived filename — ids on a cached snapshot can go stale, the name is
- * stable.
+ * stable. (A name shared with another attachment of the message carries a hash of
+ * the attachment id, see attachmentDiskNames: with a stale id that attachment is
+ * reported as not found, never served another attachment's file.)
  */
 export async function downloadAttachment(args: {
     messageId: string;
@@ -1815,7 +1849,8 @@ export async function downloadAttachment(args: {
         if (!data) {
             const wanted = path.basename(savedPath);
             const metadata = await listAttachmentMetadata(messageId);
-            const match = metadata.find((att) => att.id && att.name && attachmentDiskName(messageId, att.name) === wanted);
+            const diskNames = attachmentDiskNames(messageId, metadata);
+            const match = metadata.find((att) => att.id && diskNames.get(att.id) === wanted);
             if (!match?.id) return { ok: false, error: 'Attachment not found in message.' };
             data = await fetchAttachmentBytes(messageId, match.id);
         }
