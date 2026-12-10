@@ -13,7 +13,10 @@ const { classifyMock, logMock } = vi.hoisted(() => ({
   classifyMock: vi.fn(async () => ({ importance: 'important', category: 'correspondence', knowledge: 'extract' })),
   logMock: vi.fn<(entry: { runId?: string }) => Promise<void>>(async () => undefined),
 }));
-vi.mock('./classify_thread.js', () => ({ classifyThread: classifyMock }));
+vi.mock('./classify_thread.js', () => ({
+  // sync_outlook's sweeps also import these; a factory mock that lacks them makes the sweep throw (and be swallowed).
+  classifierPausedUntil: async () => null,
+  shouldStopRetryingDeferred: () => false, classifyThread: classifyMock }));
 vi.mock('../di/container.js', () => ({ default: { resolve: vi.fn() } }));
 vi.mock('../services/service_logger.js', () => ({
   serviceLogger: { log: logMock, startRun: vi.fn(async () => ({ service: 'outlook', runId: 'r', startedAt: Date.now() })) },

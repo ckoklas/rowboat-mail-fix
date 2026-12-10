@@ -9,6 +9,9 @@ process.env.ROWBOAT_WORKDIR = WORKDIR;
 
 const { logMock } = vi.hoisted(() => ({ logMock: vi.fn<(entry: { runId?: string; details?: unknown }) => Promise<void>>(async () => undefined) }));
 vi.mock('./classify_thread.js', () => ({
+  // sync_outlook's sweeps also import these; a factory mock that lacks them makes the sweep throw (and be swallowed).
+  classifierPausedUntil: async () => null,
+  shouldStopRetryingDeferred: () => false,
   classifyThread: vi.fn(async () => ({ importance: 'important', category: 'correspondence', knowledge: 'extract' })),
 }));
 vi.mock('../di/container.js', () => ({ default: { resolve: vi.fn() } }));
