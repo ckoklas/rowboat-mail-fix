@@ -280,16 +280,55 @@ async function fetchAttachmentBytes(messageId: string, attachmentId: string): Pr
     return (await fetchAttachment(messageId, attachmentId))?.contentBytes ?? null;
 }
 
+/**
+ * Largest attachment the background sync fetches by itself (2026-12-10). The attachment listing used to fail for every
+ * message, so no attachment was ever downloaded in production; fixing it starts automatic downloads for the first time.
+ * Gmail's provider limit (25 MB) already bounds the Gmail path; Exchange Online lets an administrator raise a message to
+ * 150 MB, and a download holds the base64 JSON, its string and the decoded buffer in memory at once. Bigger files stay
+ * in the snapshot as metadata and are fetched on demand (downloadAttachment is not limited).
+ */
+const AUTO_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
+
+/** Graph's `size` is advisory (it has been reported to differ from the real length), so it only avoids a request. */
+const exceedsAutoLimit = (size: number | undefined): boolean => typeof size === 'number' && size > AUTO_ATTACHMENT_MAX_BYTES;
+
+/** Decoded attachment content, or null when the response carries nothing usable (missing, empty, undecodable, too big). */
+function decodeAttachment(contentBytes: string | null | undefined, maxBytes = Infinity): Buffer | null {
+    if (typeof contentBytes !== 'string' || contentBytes.length === 0) return null;
+    const bytes = Buffer.from(contentBytes, 'base64');
+    return bytes.length > 0 && bytes.length <= maxBytes ? bytes : null;
+}
+
+/**
+ * Write-then-rename (same pattern as writeEmailMarkdownIfChanged): a full disk or a crash mid-write must not leave a
+ * truncated file under the final name, because every caller treats "the file exists" as "the download is complete".
+ */
+function writeAttachmentFile(filePath: string, bytes: Buffer): void {
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    try {
+        fs.writeFileSync(tmp, bytes);
+        fs.renameSync(tmp, filePath);
+    } catch (err) {
+        fs.rmSync(tmp, { force: true });
+        throw err;
+    }
+}
+
 async function saveAttachmentToDisk(messageId: string, att: GraphAttachment): Promise<string | null> {
     if (!att.id || !att.name) return null;
     const diskName = attachmentDiskName(messageId, att.name);
     const filePath = path.join(ATTACHMENTS_DIR, diskName);
     if (fs.existsSync(filePath)) return diskName;
+    if (exceedsAutoLimit(att.size)) {
+        console.log(`[Outlook] Not downloading attachment ${diskName} automatically (${att.size} bytes); it is fetched on demand.`);
+        return null;
+    }
     try {
         // The inline-image pass of the snapshot may already hold the bytes: do not request them twice.
-        const bytes = att.contentBytes !== undefined ? att.contentBytes : await fetchAttachmentBytes(messageId, att.id);
+        const encoded = att.contentBytes !== undefined ? att.contentBytes : await fetchAttachmentBytes(messageId, att.id);
+        const bytes = decodeAttachment(encoded, AUTO_ATTACHMENT_MAX_BYTES);
         if (!bytes) return null;
-        fs.writeFileSync(filePath, Buffer.from(bytes, 'base64'));
+        writeAttachmentFile(filePath, bytes);
         console.log(`[Outlook] Saved attachment: ${diskName}`);
         return diskName;
     } catch (err) {
@@ -380,14 +419,14 @@ async function parseConversationSnapshot(
                 if (originalHtml && hasCidImages) {
                     // The listing has no contentId (see listAttachmentMetadata). The single-attachment response that
                     // returns the bytes also carries it, so each candidate costs exactly one request.
-                    const inline = metadata.filter((a) => a.isInline && a.id && (a.contentType ?? '').startsWith('image/'));
+                    const inline = metadata.filter((a) => a.isInline && a.id && (a.contentType ?? '').startsWith('image/') && !exceedsAutoLimit(a.size));
                     const withBytes: Array<{ contentId: string; contentType: string; bytes: string }> = [];
                     for (const att of inline) {
                         try {
                             const full = await fetchAttachment(msg.id, att.id!);
                             const cid = full?.contentId?.replace(/^<|>$/g, '').trim();
                             const referencedInHtml = !!cid && new RegExp(`cid:${cid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(originalHtml);
-                            if (referencedInHtml && full?.contentBytes) {
+                            if (referencedInHtml && decodeAttachment(full?.contentBytes, AUTO_ATTACHMENT_MAX_BYTES)) {
                                 withBytes.push({ contentId: full!.contentId!, contentType: att.contentType || 'image/png', bytes: full!.contentBytes! });
                                 embedded.add(att.id!);
                             } else if (full) {
@@ -1781,8 +1820,9 @@ export async function downloadAttachment(args: {
             data = await fetchAttachmentBytes(messageId, match.id);
         }
 
-        if (!data) return { ok: false, error: 'Attachment had no data.' };
-        fs.writeFileSync(absPath, Buffer.from(data, 'base64'));
+        const bytes = decodeAttachment(data);
+        if (!bytes) return { ok: false, error: 'Attachment had no data.' };
+        writeAttachmentFile(absPath, bytes);
         return { ok: true };
     } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
