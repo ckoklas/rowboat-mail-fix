@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -686,19 +687,166 @@ describe('resource safeguards for automatic downloads', () => {
   });
 });
 
-describe('known limits (not changed here) and bounded retries', () => {
-  it('KNOWN LIMIT (same naming as Gmail, reported not changed): two attachments with one name on one message share one file', async () => {
-    // The disk name is hash(messageId) + the cleaned file name, so the second same-named attachment finds the first's file
-    // and is treated as already saved. A fix changes the naming of both providers and the on-demand lookup: an owner decision.
-    await syncMailbox([msg('m1', 'c1', [file('a1', 'image.png', { bytes: bytesOf('first') }), file('a2', 'image.png', { bytes: bytesOf('second') })])]);
+describe('attachments that share a name on one message', () => {
+  // The disk name is hash(messageId) + the cleaned file name. Two attachments of one message with the same name used to
+  // share one file: the first download won and the other attachment was served its bytes (2026-12-10).
+  const plainDisk = (messageId: string, name: string) => `${crypto.createHash('sha1').update(messageId).digest('hex').slice(0, 12)}_${name}`;
+  const twins = () => [file('a1', 'image.png', { bytes: bytesOf('first') }), file('a2', 'image.png', { bytes: bytesOf('second') })];
+  const pathsById = (conv: string): Record<string, string> => Object.fromEntries(snapshot(conv)!.attachments!.map((a) => [a.attachmentId ?? '', a.savedPath]));
+  const onDisk = (savedPath: string) => fs.readFileSync(path.join(WORKDIR, savedPath));
 
-    expect(savedFiles()).toHaveLength(1);
-    expect(fs.readFileSync(path.join(ATTACH_DIR, savedFiles()[0]!))).toEqual(bytesOf('first'));
-    expect(singleIds()).toEqual(['a1']);
-    expect(snapshot('c1')?.attachments?.map((a) => a.attachmentId)).toEqual(['a1', 'a2']);
-    expect(new Set(snapshot('c1')?.attachments?.map((a) => a.savedPath)).size).toBe(1);
+  it('each attachment gets its own file with its own bytes, in the snapshot, on disk and in the mirror', async () => {
+    await syncMailbox([msg('m1', 'c1', twins())]);
+
+    const paths = pathsById('c1');
+    expect(paths.a1).not.toBe(paths.a2);
+    expect(onDisk(paths.a1!)).toEqual(bytesOf('first'));
+    expect(onDisk(paths.a2!)).toEqual(bytesOf('second'));
+    expect(savedFiles()).toHaveLength(2);
+    expect(singleIds()).toEqual(['a1', 'a2']); // neither was skipped as "already saved"
+    const links = [...mirror('c1').matchAll(/\[image\.png\]\(attachments\/([^)]+)\)/g)].map((m) => m[1]);
+    expect(links).toEqual([path.basename(paths.a1!), path.basename(paths.a2!)]);
+    expect(path.extname(paths.a1!)).toBe('.png'); // the extension survives, so the file still opens with the right program
   });
 
+  it('does not depend on the order Graph lists them in', async () => {
+    const fx = msg('m1', 'c1', twins());
+    await syncMailbox([fx]);
+    const first = pathsById('c1');
+
+    // Same message, listed the other way round, with everything derived thrown away: the paths must come out the same.
+    for (const dir of [SYNC_DIR, CACHE_DIR]) fs.rmSync(dir, { recursive: true, force: true });
+    fx.attachments.reverse();
+    fx.modified = '2026-12-02T10:00:00Z';
+    deltaChanges = [fx];
+    await performSync();
+
+    expect(pathsById('c1')).toEqual(first);
+    expect(onDisk(first.a1!)).toEqual(bytesOf('first'));
+    expect(onDisk(first.a2!)).toEqual(bytesOf('second'));
+    expect(savedFiles()).toHaveLength(2);
+  });
+
+  it('a name that is unique on its message keeps the exact path it always had, next to renamed twins', async () => {
+    await syncMailbox([msg('m1', 'c1', [file('r1', 'report.pdf'), ...twins()])]);
+
+    expect(pathsById('c1').r1).toBe(`gmail_sync/attachments/${plainDisk('m1', 'report.pdf')}`);
+    expect(savedFiles()).toContain(plainDisk('m1', 'report.pdf'));
+  });
+
+  it('a file already under the old plain name is still used for a unique attachment, with no new request', async () => {
+    fs.mkdirSync(ATTACH_DIR, { recursive: true });
+    fs.writeFileSync(path.join(ATTACH_DIR, plainDisk('m1', 'report.pdf')), 'already here');
+    await syncMailbox([msg('m1', 'c1', [file('a1', 'report.pdf')])]);
+
+    expect(singleIds()).toEqual([]);
+    expect(fs.readFileSync(path.join(ATTACH_DIR, plainDisk('m1', 'report.pdf')), 'utf-8')).toBe('already here');
+  });
+
+  it('a file an older build left under the shared plain name is served for neither twin', async () => {
+    fs.mkdirSync(ATTACH_DIR, { recursive: true });
+    fs.writeFileSync(path.join(ATTACH_DIR, plainDisk('m1', 'image.png')), 'first twin, written by the old naming');
+    await syncMailbox([msg('m1', 'c1', twins())]);
+
+    const paths = pathsById('c1');
+    expect(onDisk(paths.a1!)).toEqual(bytesOf('first'));
+    expect(onDisk(paths.a2!)).toEqual(bytesOf('second'));
+    expect(Object.values(paths)).not.toContain(`gmail_sync/attachments/${plainDisk('m1', 'image.png')}`);
+  });
+
+  it('on-demand download returns each twin its own bytes, by id and when the stored id is stale', async () => {
+    await syncMailbox([msg('m1', 'c1', twins())]);
+    const paths = pathsById('c1');
+    for (const p of Object.values(paths)) fs.rmSync(path.join(WORKDIR, p));
+
+    expect(await sync.downloadAttachment({ messageId: 'm1', savedPath: paths.a2!, attachmentId: 'a2' })).toEqual({ ok: true });
+    expect(onDisk(paths.a2!)).toEqual(bytesOf('second'));
+    expect(fs.existsSync(path.join(WORKDIR, paths.a1!))).toBe(false); // downloading one twin does not create the other
+
+    // The by-name fallback: the stale id is useless, and the listing identifies the twin by its own id-derived name.
+    expect(await sync.downloadAttachment({ messageId: 'm1', savedPath: paths.a1!, attachmentId: 'stale-id' })).toEqual({ ok: true });
+    expect(onDisk(paths.a1!)).toEqual(bytesOf('first'));
+  });
+
+  describe('an inline sibling with the same name (the names come from the whole listing at every call site)', () => {
+    // A real "image.png" next to an inline "image.png" that nothing embeds: both are in the listing, so both get an id-derived name.
+    const build = () => msg('m1', 'c1', [
+      file('a1', 'image.png', { contentType: 'image/png', bytes: bytesOf('real') }),
+      inlineImage('i1', 'unused@x', { name: 'image.png', bytes: bytesOf('inline') }),
+    ], '<p>no image reference</p>');
+
+    it('the Markdown mirror links the very file the snapshot refers to, and no second file is written', async () => {
+      await syncMailbox([build()]);
+
+      const real = snapshot('c1')!.attachments!.find((a) => a.attachmentId === 'a1')!;
+      expect(mirror('c1')).toContain(`[image.png](attachments/${path.basename(real.savedPath)})`);
+      expect(onDisk(real.savedPath)).toEqual(bytesOf('real'));
+      expect(singleIds()).toEqual(['a1', 'i1']); // each attachment fetched once; the second pass found a1's file under the same name
+      expect(savedFiles()).toHaveLength(2);
+    });
+
+    it('the by-name fallback of an on-demand download finds the real attachment among its same-named inline sibling', async () => {
+      await syncMailbox([build()]);
+      const real = snapshot('c1')!.attachments!.find((a) => a.attachmentId === 'a1')!;
+      fs.rmSync(path.join(WORKDIR, real.savedPath));
+
+      expect(await sync.downloadAttachment({ messageId: 'm1', savedPath: real.savedPath, attachmentId: 'stale-id' })).toEqual({ ok: true });
+      expect(onDisk(real.savedPath)).toEqual(bytesOf('real'));
+    });
+  });
+
+  it('an id that Graph lists twice is one attachment: a unique name keeps its old path', async () => {
+    await syncMailbox([msg('m1', 'c1', [file('a1', 'report.pdf'), file('a1', 'report.pdf')])]);
+
+    expect(new Set(snapshot('c1')!.attachments!.map((a) => a.savedPath))).toEqual(new Set([`gmail_sync/attachments/${plainDisk('m1', 'report.pdf')}`]));
+    expect(savedFiles()).toEqual([plainDisk('m1', 'report.pdf')]);
+  });
+
+  it.each([
+    ['names that differ only in case (a case-insensitive filesystem would merge them)', 'Report.pdf', 'report.PDF'],
+    ['names that differ only in Unicode normalisation (macOS treats them as one)', 'caf\u00e9.pdf', 'cafe\u0301.pdf'],
+    ['names that clean to the same name', 'a:b.pdf', 'ab.pdf'],
+    ['long names whose first 100 characters agree', `${'x'.repeat(100)}-1.pdf`, `${'x'.repeat(100)}-2.pdf`],
+  ])('%s do not share a file', async (_label, n1, n2) => {
+    await syncMailbox([msg('m1', 'c1', [file('a1', n1, { bytes: bytesOf('one') }), file('a2', n2, { bytes: bytesOf('two') })])]);
+
+    const paths = pathsById('c1');
+    // The invariant that matters on macOS and Windows: no two paths are equal once case and Unicode form are ignored.
+    expect(new Set(Object.values(paths).map((p) => p.normalize('NFC').toLowerCase())).size).toBe(2);
+    expect(onDisk(paths.a1!)).toEqual(bytesOf('one'));
+    expect(onDisk(paths.a2!)).toEqual(bytesOf('two'));
+  });
+
+  it('three attachments with one name get three files', async () => {
+    await syncMailbox([msg('m1', 'c1', ['a1', 'a2', 'a3'].map((id) => file(id, 'scan.pdf', { bytes: bytesOf(`scan-${id}`) })))]);
+
+    const paths = pathsById('c1');
+    expect(new Set(Object.values(paths)).size).toBe(3);
+    for (const id of ['a1', 'a2', 'a3']) expect(onDisk(paths[id]!)).toEqual(bytesOf(`scan-${id}`));
+  });
+
+  it('whether an inline image was embedded does not move where a same-named real attachment is saved', async () => {
+    const html = `<p>Hi</p>${img('logo1')}`;
+    const build = () => [inlineImage('i1', 'logo1', { name: 'image.png' }), file('a1', 'image.png', { contentType: 'image/png', bytes: bytesOf('real') })];
+
+    await syncMailbox([msg('m1', 'c1', build(), html)]);
+    const embeddedRun = pathsById('c1').a1;
+    expect(snapshot('c1')?.bodyHtml).toContain(dataUrl('i1'));
+
+    // Same message again, but now the image download fails, so the image stays an attachment next to the real one.
+    for (const dir of [SYNC_DIR, CACHE_DIR]) fs.rmSync(dir, { recursive: true, force: true });
+    fault.single.set('i1', 500);
+    const fx = msg('m1', 'c1', build(), html, { modified: '2026-12-02T10:00:00Z' });
+    deltaChanges = [fx];
+    mailbox = [fx];
+    await performSync();
+
+    expect(pathsById('c1').a1).toBe(embeddedRun);
+    expect(onDisk(embeddedRun!)).toEqual(bytesOf('real'));
+  });
+});
+
+describe('bounded retries', () => {
   it('a download that keeps failing is attempted once per processing of the conversation, never in a loop', async () => {
     fault.single.set('a1', 500);
     const fx = msg('m1', 'c1', [file('a1', 'report.pdf')]);
