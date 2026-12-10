@@ -252,17 +252,32 @@ function attachmentDiskName(messageId: string, name: string): string {
     return `${shortHash(messageId)}_${cleanFilename(name || 'attachment')}`;
 }
 
+/**
+ * Base-type properties only (2026-12-10). `contentId` is defined on the derived fileAttachment type, not on
+ * microsoft.graph.attachment, so selecting it on this collection is rejected with HTTP 400 ("Could not find a
+ * property named 'contentId' on type 'microsoft.graph.attachment'") and every message with an attachment lost its
+ * attachment listing. The $select stays so `contentBytes` (also file-only) is never returned for the whole list;
+ * the content id of an inline image comes from the single-attachment response instead (see fetchAttachment).
+ * The qualified `microsoft.graph.fileAttachment/contentId` form is not documented for this endpoint, so it is not used.
+ */
+const ATTACHMENT_LIST_SELECT = 'id,name,contentType,size,isInline';
+
 async function listAttachmentMetadata(messageId: string): Promise<GraphAttachment[]> {
     return graphGetAllPages<GraphAttachment>(
-        `/me/messages/${encodeURIComponent(messageId)}/attachments?$select=id,name,contentType,size,isInline,contentId`,
+        `/me/messages/${encodeURIComponent(messageId)}/attachments?$select=${ATTACHMENT_LIST_SELECT}`,
     );
 }
 
-async function fetchAttachmentBytes(messageId: string, attachmentId: string): Promise<string | null> {
+/** One attachment in full: a file attachment carries `contentBytes` and `contentId`; item/reference attachments carry neither. */
+async function fetchAttachment(messageId: string, attachmentId: string): Promise<GraphAttachment | null> {
     const att = await OutlookClientFactory.graphFetch<GraphAttachment>(
         `/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`,
     );
-    return att?.contentBytes ?? null;
+    return att ?? null;
+}
+
+async function fetchAttachmentBytes(messageId: string, attachmentId: string): Promise<string | null> {
+    return (await fetchAttachment(messageId, attachmentId))?.contentBytes ?? null;
 }
 
 async function saveAttachmentToDisk(messageId: string, att: GraphAttachment): Promise<string | null> {
@@ -356,14 +371,21 @@ async function parseConversationSnapshot(
 
                 // Inline images referenced via cid: get baked into the HTML.
                 if (originalHtml && /src\s*=\s*["']?cid:/i.test(originalHtml)) {
-                    const inline = metadata.filter((a) => a.isInline && a.contentId && a.id && (a.contentType ?? '').startsWith('image/'));
+                    // The listing has no contentId (see listAttachmentMetadata). The single-attachment response that
+                    // returns the bytes also carries it, so each candidate still costs exactly one request. It is
+                    // recorded on the metadata entry so the real-attachment filter below can tell which inline
+                    // images were inlined.
+                    const inline = metadata.filter((a) => a.isInline && a.id && (a.contentType ?? '').startsWith('image/'));
                     const withBytes: Array<{ contentId: string; contentType: string; bytes: string }> = [];
                     for (const att of inline) {
                         try {
-                            const bytes = await fetchAttachmentBytes(msg.id, att.id!);
-                            if (bytes) withBytes.push({ contentId: att.contentId!, contentType: att.contentType || 'image/png', bytes });
+                            const full = await fetchAttachment(msg.id, att.id!);
+                            if (full?.contentId) att.contentId = full.contentId;
+                            if (full?.contentId && full.contentBytes) {
+                                withBytes.push({ contentId: full.contentId, contentType: att.contentType || 'image/png', bytes: full.contentBytes });
+                            }
                         } catch (err) {
-                            console.warn(`[Outlook] inline image fetch failed for ${att.contentId}:`, err);
+                            console.warn(`[Outlook] inline image fetch failed for ${att.name ?? att.id}:`, err);
                         }
                     }
                     if (withBytes.length > 0) bodyHtml = inlineCidImages(originalHtml, withBytes);
