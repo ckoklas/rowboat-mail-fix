@@ -35,7 +35,7 @@ core and several upstream tests (5 s timeouts) fail under CPU throttling.
 ## Release-candidate image
 ```sh
 ops/rowboat-fix/build-rc.sh <repo> <commit> <upstream-base-sha>   # git archive of that commit only
-ops/rowboat-fix/rc-smoke.sh rowboat-headless-fix:<sha12>          # lifecycle check
+ops/rowboat-fix/rc-smoke.sh --health image rowboat-headless-fix:<sha12>   # lifecycle check
 ```
 `build-rc.sh` refuses to overwrite an existing tag and never touches running
 containers. `rc-smoke.sh` runs the image with `--network none`, no published
@@ -47,8 +47,15 @@ Production-compatible variant (Debian 12, `/app`, 10001:10001; see
 BASE_IMAGE=node:22-bookworm-slim TAG_SUFFIX=-bookworm \
   DOCKERFILE_REL=ops/rowboat-fix/Dockerfile.headless-bookworm \
   ops/rowboat-fix/build-rc.sh <repo> <commit> <upstream-base-sha>   # platform linux/amd64, base pinned to its digest
-ops/rowboat-fix/rc-smoke.sh rowboat-headless-fix:<sha12>-bookworm
+ops/rowboat-fix/rc-smoke.sh --health image rowboat-headless-fix:<sha12>-bookworm
 ```
+The reference images define their own `HEALTHCHECK` and `ROWBOAT_SERVER_PORT`, so
+they are checked with `--health image`. An image built from a deployment's own
+Dockerfile may define neither (the production one does not: its Compose service
+owns the health check and the server uses its default port); the default,
+`--health compose`, applies the Compose profile and verifies the running
+container's effective check, and `--port N` names the port that must answer
+([F](F-deployment-and-rollback-runbook.md) §4).
 `rc-smoke.sh` runs under 2 CPUs, 3 GiB, `--cap-drop ALL`, `no-new-privileges`,
 telemetry off, with the home volume at `/home/rowboat`, and asserts the image
 and the running container match that profile (the older Trixie image declares a
@@ -76,3 +83,12 @@ docker ps -aq --filter label=rowboatfix=1 | xargs -r docker rm -f
 docker volume ls -q --filter label=rowboatfix=1 | xargs -r docker volume rm
 ```
 Never run `docker system|volume|container|image prune`.
+
+## Harness tests
+`ops/rowboat-fix/test-smoke-harness.sh` tests the smoke harness's own assumptions
+(health check in the image or in Compose, optional `ROWBOAT_SERVER_PORT`, `docker
+exec` stdin, build identity) with two small stub images and the wrong
+configurations as negative controls. It runs on the host, because it needs Docker;
+its containers use `--network none` and carry the label `rowboatfix=1`. Set
+`RC_IMAGE=<image with python3>` to include the python3 heredoc case.
+

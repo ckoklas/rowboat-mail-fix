@@ -17,6 +17,7 @@ Rowboat (Apache-2.0), kept as separate branches and combined on
 | [I](I-background-ai-coverage.md) | which background AI services honor the cooldown |
 | [J](J-outlook-init-scalability.md) | Outlook initialization at 150k and 1M messages |
 | [K](K-upstream-synchronization-and-harbor-upgrade.md) | the frozen upstream base, what upstream added, overlap review, the Harbor upgrade |
+| [L](L-production-log-and-version-reference.md) | what the production logs and `/health` show that is expected, and which build is running |
 
 Branches: `main` (mirror of upstream), `fix/email-mirror`, `fix/outlook-delta`,
 `fix/ai-retry`, `deployment/stable`. Tooling: `ops/rowboat-fix/`.

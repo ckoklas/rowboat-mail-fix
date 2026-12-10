@@ -44,7 +44,7 @@ overwrite an existing tag.
 
 ## 4. Validate the candidate image before touching production
 On a separate host or a disposable network: `ops/rowboat-fix/rc-smoke.sh
-<candidate image>`. It runs the image offline under the hardened runtime profile
+[--health compose|image] [--port N] <candidate image>`. It runs the image offline under the hardened runtime profile
 (2 CPUs, 3 GiB, all capabilities dropped, `no-new-privileges`, UID/GID 10001,
 home at `/home/rowboat`) and checks: the profile held (platform, base, user, `/app`,
 port 3220, capabilities, limits, telemetry configuration, with negative
@@ -52,6 +52,56 @@ controls), health, auth, restart persistence, clean stop, ingestion respected
 (with a positive control) and a first boot on an empty home volume. The check
 count and results of the release image are in the annotated release tag.
 It validates nothing about live providers, ACP, Harbor or mailboxes.
+
+### Health check and port: what the image defines and what the deployment does
+Two things the first version of the script assumed are properties of the
+**deployment**, not of the image (found when the harness was run against the
+production image, 2026-12-10):
+
+- **The health check lives in the Compose service.** The production Dockerfile
+  defines no `HEALTHCHECK`; the service does. `--health compose` (the default)
+  applies the same check to `docker run` and then verifies the **running
+  container's effective check** (command, interval, timeout, retries, start
+  period) with `docker inspect`. `--health image` is for an image that carries
+  its own check, as the reference Dockerfiles do; it requires that check to exist.
+  The Compose profile, which `smoke-lib.sh` generates and the harness test
+  compares with this block (so the two cannot drift):
+
+<!-- rc-compose-health:begin -->
+```yaml
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3220/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+```
+<!-- rc-compose-health:end -->
+
+  `docker run --health-cmd` stores the same command as `CMD-SHELL`; the script
+  compares the command text, so both spellings match. The check needs `curl` in
+  the image (the production image installs it); the script fails in seconds
+  instead of timing out if it is missing.
+- **The port is the server's default, not a required variable.** The server
+  listens on 3220 unless `ROWBOAT_SERVER_PORT` (or a `port` in the work dir's
+  `config/server.json`; a fresh synthetic home has none) overrides it
+  (`apps/x/apps/server/src/config.ts`). The production image sets no such
+  variable and **none should be added to it**. `--port N` (default 3220) states
+  what the image must be configured for: its `ROWBOAT_SERVER_PORT` if it sets
+  one, otherwise the built-in default, which is 3220, so any other `--port`
+  fails up front for an image with no variable. The check also fails if nothing
+  answers `/health` on `N`, or if the server's start-up line shows a different
+  port (it moves to the next port when `N` is taken, and logs the one it bound).
+- **Docker's health status lags.** Under this profile it turns `unhealthy` only
+  after 5 failed probes 30 s apart, so a server that hangs after boot would still
+  read `healthy` for minutes. The script therefore also probes `/health` directly
+  after the background ticks (5 s timeout), and its profile constants cannot be
+  changed from the operator's environment.
+
+Do not change the production Dockerfile to satisfy the harness; change the
+harness. `ops/rowboat-fix/test-smoke-harness.sh` holds the regression tests for
+both shapes (an image with its own check and variable, an image with neither),
+including the wrong configurations.
 
 ### Moving the exact tested image (optional, no registry)
 Build and test once, then transfer that image instead of rebuilding on the
@@ -90,6 +140,12 @@ No config migration is required: new state fields are optional and new files
 are created on demand.
 
 ## 6. First checks (ingestion still paused)
+- Which build is running (read-only): `ops/rowboat-fix/verify-deployed-revision.sh
+  <core-container> <release-sha>` compares the **image's** `org.opencontainers.image.revision`
+  label with the expected commit (a label given to the container at run time is
+  ignored and reported) and prints the image ID, the other labels and `/health`. **`/health`'s `serverVersion` is not the build identity**: it is
+  `npm_package_version`, which the production Dockerfile deliberately keeps at
+  `1.1.4` (see [L](L-production-log-and-version-reference.md)).
 - Container healthy; `/health` returns `name: rowboat-server`; interactive
   chat, model selection, MCP tools, Spaces/Harbor connection work.
 - Existing notes, conversations, auth and `knowledge_sources.json` unchanged
@@ -291,3 +347,31 @@ repository cannot supply it; none of it is requested here):
    was verified).
 Until those are answered, a Harbor image built from the official Dockerfile is
 **upstream-equivalent**, not production-equivalent.
+
+## 13. Running a script inside the running container (`docker exec`)
+`docker exec` forwards your terminal's stdin to the process **only with `-i`**.
+Without it a heredoc is silently dropped: `python3 -` reads an empty program,
+exits 0 and prints nothing, which looks like "the diagnostic found nothing".
+
+```sh
+# correct: -i attaches stdin
+docker exec -i <core-container> python3 - <<'PY'
+import json, sys
+print(json.dumps({"python": sys.version_info[:2]}))
+PY
+
+# wrong: no output, exit 0 (documented here as the counterexample)
+docker exec <core-container> python3 - <<'PY'   # rc-allow-no-stdin: shows the broken form
+print("never runs")
+PY
+```
+- `-it` is for an interactive terminal; do not use it when piping or redirecting
+  (no TTY). `docker compose exec` attaches stdin by default; add `-T` when there
+  is no terminal.
+- A diagnostic should treat empty output as a failure, not as "nothing found":
+  `out=$(docker exec -i <core-container> python3 - <<'PY' ... PY) && [ -n "$out" ]`.
+- `ops/rowboat-fix/check-docker-exec-stdin.sh` scans `ops/` and `docs/` for
+  `docker exec` commands that read stdin without `-i` (heredoc, `<`, a pipe, or
+  `python3 -` / `node -` / `sh -s`); an `-i` that belongs to the container's own
+  command (`grep -i`) does not count. The harness test runs it.
+
