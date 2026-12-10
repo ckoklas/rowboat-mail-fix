@@ -1252,3 +1252,73 @@ describe('simulated corporate mailbox: first sync, restart, replay, change and r
     expect(state().pending_conversations).toBeUndefined();
   });
 });
+
+describe('malformed base64 content never becomes a file', () => {
+  // Buffer.from(text, 'base64') skips what it does not understand and decodes a truncated tail, so a damaged response used to be
+  // saved as a complete-looking file with the wrong bytes (2026-12-10).
+  const raw = (n: number) => Buffer.from(Array.from({ length: n }, (_, i) => (i * 37 + 11) % 256));
+  const standard = (n: number) => raw(n).toString('base64'); // 30 bytes: no padding, 31: "==", 32: "="
+  const special = Buffer.from([0xfb, 0xff, 0xfe, 0xfa, 0xfc]); // its base64 uses '+' and '/'
+
+  const accepted: Array<[string, string, Buffer]> = [
+    ['padded (no padding needed)', standard(30), raw(30)],
+    ['padded with ==', standard(31), raw(31)],
+    ['padded with =', standard(32), raw(32)],
+    ['not padded', standard(31).replace(/=+$/, ''), raw(31)],
+    ['wrapped in MIME-style lines', standard(90).replace(/(.{76})/g, '$1\r\n'), raw(90)],
+    ['using + and /', special.toString('base64'), special],
+    ['ending in bits that are not zero (they carry no data: QR== is the same byte as QQ==)', 'QR==', Buffer.from('A')],
+  ];
+  const rejected: Array<[string, string]> = [
+    ['a stray character inside', `${standard(31).slice(0, 10)}!${standard(31).slice(10)}`],
+    ['the URL-safe alphabet', special.toString('base64url')],
+    ['a one-character tail (truncated mid group)', standard(30).slice(0, -3)],
+    ['padding that does not complete the group', standard(31).replace(/=+$/, '=')],
+    ['excess padding', `${standard(32)}=`],
+    ['two encoded values joined', standard(31) + standard(31)],
+    ['a space inside (only CR and LF are line breaks)', `${standard(30).slice(0, 10)} ${standard(30).slice(10)}`],
+    ['a data URL', `data:application/pdf;base64,${standard(30)}`],
+    ['an error page', '<html><body>Service Unavailable</body></html>'],
+    ['padding only', '=='],
+    ['whitespace only', ' \r\n '],
+  ];
+
+  it.each(accepted)('accepts content that is %s, byte for byte', async (_label, contentBytes, expected) => {
+    await syncMailbox([msg('m1', 'c1', [file('a1', 'doc.bin', { bytes: expected, contentBytesOverride: contentBytes })])]);
+
+    expect(fs.readFileSync(path.join(ATTACH_DIR, savedDisk('doc.bin')))).toEqual(expected);
+  });
+
+  it.each(rejected)('rejects content with %s: nothing is saved, by the sync or on demand, and the metadata is kept', async (_label, contentBytes) => {
+    await syncMailbox([msg('m1', 'c1', [file('a1', 'doc.bin', { contentBytesOverride: contentBytes }), file('a2', 'good.pdf')], '<p>Body stays</p>')]);
+
+    expect(savedNames()).toEqual(['good.pdf']); // no file under the damaged one's name, and no temporary file either
+    expect(mirror('c1')).toContain('Body stays');
+    expect(mirror('c1')).not.toContain('doc.bin');
+    const entry = snapshot('c1')?.attachments?.find((a) => a.filename === 'doc.bin');
+    expect(entry).toMatchObject({ attachmentId: 'a1', messageId: 'm1' });
+
+    const result = await sync.downloadAttachment({ messageId: 'm1', savedPath: entry!.savedPath, attachmentId: 'a1' });
+    expect(result).toEqual({ ok: false, error: 'Attachment had no usable data.' });
+    expect(fs.existsSync(path.join(WORKDIR, entry!.savedPath))).toBe(false);
+    expect(savedNames()).toEqual(['good.pdf']);
+  });
+
+  it('a damaged inline image is not embedded: the body keeps the cid: reference and the image stays an attachment', async () => {
+    await syncMailbox([msg('m1', 'c1', [inlineImage('i1', 'logo1', { contentBytesOverride: `${standard(31).slice(0, 10)}!${standard(31).slice(10)}` })], `<p>Body stays</p>${img('logo1')}`)]);
+
+    expect(snapshot('c1')?.bodyHtml).toContain('cid:logo1');
+    expect(snapshot('c1')?.bodyHtml).not.toContain('data:image');
+    expect(attachmentNames('c1')).toEqual(['i1.png']);
+    expect(savedFiles()).toEqual([]);
+    expect(singleIds()).toEqual(['i1']); // the response was fetched once and reused for the save decision
+  });
+
+  it('an intact inline image that is not padded is still embedded', async () => {
+    const png = raw(31);
+    await syncMailbox([msg('m1', 'c1', [inlineImage('i1', 'logo1', { bytes: png, contentBytesOverride: standard(31).replace(/=+$/, '') })], img('logo1'))]);
+
+    expect(snapshot('c1')?.bodyHtml).toContain('data:image/png;base64,');
+    expect(snapshot('c1')?.bodyHtml).not.toContain('cid:');
+  });
+});
