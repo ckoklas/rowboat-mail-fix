@@ -67,12 +67,24 @@ sha256sum rowboat-<sha12>-bookworm.tar > rowboat-<sha12>-bookworm.tar.sha256
 # transfer both files by a channel you trust, then on the target:
 sha256sum -c rowboat-<sha12>-bookworm.tar.sha256
 docker load -i rowboat-<sha12>-bookworm.tar
-docker image inspect rowboat-headless-fix:<sha12>-bookworm --format '{{.Id}}'   # must equal the recorded image id
+docker image inspect rowboat-headless-fix:<sha12>-bookworm --format '{{.Id}}'   # compare with the recorded id (below)
 ```
 The archive contains the application bundle and the dependency tree (no
 credentials or data), so treat it like any build artifact. Keep it outside this
 repository. The checksum proves the file arrived intact; the image id proves it
 is the tested image.
+
+**The image id depends on the engine's image store.** With the containerd image
+store (the build host's configuration; recent Docker Engine releases default to it on fresh installs) `{{.Id}}` is the digest of the image index; with
+the classic store it is the digest of the image config. The archive holds both a
+legacy `manifest.json` (its `Config` entry names the config blob) and an OCI
+`index.json`. On the build host record `{{.Id}}` **and**
+`tar -xOf <archive> manifest.json` (the `Config` blob digest), and compare
+whichever one the target engine reports. With the containerd store the archive
+is about a fifth of the image's reported size (layers are stored compressed).
+Saving the same image twice produced the same checksum here, and `docker load`
+of the archive back into the same engine returned the same id; loading on a
+different engine version was **not** tested.
 
 ## 5. Replace only the core container
 Recreate `<core-container>` from `<candidate image>` with **identical**
