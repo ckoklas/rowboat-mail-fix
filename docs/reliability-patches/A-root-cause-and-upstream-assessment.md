@@ -77,13 +77,21 @@ base; "suspected" means consistent with the evidence but not established.
   `hasAttachments` is `false` for it) was never examined, and an inline image
   whose download failed was left out of the attachment list as if it had been
   embedded. Because the fix starts attachment downloading for the first time,
-  the background download is also bounded (size limit, atomic write).
+  the background download is also bounded (size limit, atomic write). Three
+  further defects of the same code were corrected afterwards (2026-12-10, each
+  its own commit): two attachments of one message with the same file name shared
+  one cached file, so one was served the other's bytes; an inline image was
+  embedded in the cached HTML as a data URL up to the 25 MiB download limit
+  (about 33 MB of JSON per image; the limit is now 2 MiB); and
+  `Buffer.from(text, 'base64')`, which never fails, saved damaged content (a
+  stray character, a truncated tail, an error page) as a complete-looking file.
 - No test reached it: every existing Outlook fixture sets `hasAttachments: false`.
-- Reproduction: `sync_outlook_attachments.test.ts` (61 tests). Its synthetic
+- Reproduction: `sync_outlook_attachments.test.ts` (103 tests). Its synthetic
   mailbox sits at the HTTP boundary, so the real Graph client, sync, mirror,
   snapshot and download code run, and its Graph emulator applies the documented
-  base-type rule: 51 of the 61 fail on the unfixed code (the ten that pass assert that
-  ordinary messages cost no request or that a failed listing does not cost the conversation). The correction and its Graph-query decision are in
+  base-type rule: 92 of the 103 fail on the unfixed code (the eleven that pass assert behavior that must not
+  change, for example that an ordinary message costs no attachment request, that a failed listing does not cost the
+  conversation, that a file already on disk under its old name is reused, and that a replay rewrites nothing). The correction and its Graph-query decision are in
   [B](B-correction-inventory.md) §6.
 - Upstream: no fix, issue or PR (see the table below).
 
