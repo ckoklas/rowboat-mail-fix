@@ -6,15 +6,21 @@
 # the control (new client, new Harbor); each other tree is an older Harbor probed with the NEW protocol's schemas.
 # See harbor-compat-probe.mjs for what is checked and what is not. Offline, loopback only, synthetic data, throwaway servers.
 # Exit 0 only when no route is BREAKING or DIFFERENT; "absent" (a route the older Harbor does not have) is reported, not failed.
+#
+# The reverse direction (an OLD core reading a NEW Harbor, which decides whether Harbor can be upgraded first) is the same run with
+# the roles swapped: the first tree is the one whose protocol and client are being tested (the old one), the others are the Harbors
+# it talks to (the new one). The probe script itself lives in this tree: set PROBE_TREE to the tree that holds it (default: the first).
+#   PROBE_TREE=rc ./harbor-compat.sh deployed <deployed-worktree> rc
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NEW=${1:?usage: harbor-compat.sh <new-tree> <new-worktree> <other-tree>...}
+PROBE_TREE=${PROBE_TREE:-$NEW}
 WT=${2:?usage: harbor-compat.sh <new-tree> <new-worktree> <other-tree>...}
 shift 2
 [ "$#" -ge 1 ] || { echo "name at least one other tree" >&2; exit 2; }
 OTHERS="$*"
 "$HERE/../run.sh" "$NEW" "$WT" --offline -- "
-PROBE=/work/$NEW/ops/rowboat-fix/scenarios/harbor-compat-probe.mjs
+PROBE=/work/$PROBE_TREE/ops/rowboat-fix/scenarios/harbor-compat-probe.mjs
 PROTO=/work/$NEW/apps/harbor/packages/protocol/dist/index.js
 start() { # start <tree> <port> → leaves the server pid in SERVER_PID
   [ -f /work/\$1/apps/harbor/packages/server/dist/main.js ] || { echo \"tree \$1 has no built Harbor\" >&2; return 1; }
