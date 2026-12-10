@@ -321,11 +321,22 @@ const AUTO_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
 /** Graph's `size` is advisory (it has been reported to differ from the real length), so it only avoids a request. */
 const exceedsAutoLimit = (size: number | undefined): boolean => typeof size === 'number' && size > AUTO_ATTACHMENT_MAX_BYTES;
 
-/** Decoded attachment content, or null when the response carries nothing usable (missing, empty, undecodable, too big). */
+/**
+ * Decoded attachment content, or null when the response carries nothing usable (missing, empty, malformed, too big).
+ * Buffer.from(text, 'base64') never fails (2026-12-10): it skips characters outside the alphabet and decodes a truncated
+ * tail, so a damaged response would be saved as a file that looks complete. The text is therefore checked first. It has to
+ * be standard base64, padded or not (CR and LF are ignored, as in MIME): nothing outside the alphabet, padding that
+ * completes the last group, and no one-character tail. The unused bits of the last character carry no data, so they are
+ * not checked. Truncation exactly at a group boundary cannot be detected from the text; `size` is the only other signal.
+ */
 function decodeAttachment(contentBytes: string | null | undefined, maxBytes = Infinity): Buffer | null {
-    if (typeof contentBytes !== 'string' || contentBytes.length === 0) return null;
-    const bytes = Buffer.from(contentBytes, 'base64');
-    return bytes.length > 0 && bytes.length <= maxBytes ? bytes : null;
+    if (typeof contentBytes !== 'string') return null;
+    const text = contentBytes.replace(/[\r\n]+/g, '');
+    const body = text.replace(/={1,2}$/, '');
+    if (body.length === 0 || body.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(body)) return null;
+    if (text.length > body.length && text.length % 4 !== 0) return null;
+    const bytes = Buffer.from(body, 'base64');
+    return bytes.length <= maxBytes ? bytes : null;
 }
 
 /**
@@ -1865,7 +1876,7 @@ export async function downloadAttachment(args: {
         }
 
         const bytes = decodeAttachment(data);
-        if (!bytes) return { ok: false, error: 'Attachment had no data.' };
+        if (!bytes) return { ok: false, error: 'Attachment had no usable data.' };
         writeAttachmentFile(absPath, bytes);
         return { ok: true };
     } catch (err) {
