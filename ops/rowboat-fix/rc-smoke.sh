@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # Release-candidate runtime lifecycle check (program scenario H).
-#   usage: rc-smoke.sh <image-tag>
+#   usage: rc-smoke.sh [--health compose|image] [--port N] <image-tag>
+#
+#   --health compose  (default) the PRODUCTION profile: the image defines no HEALTHCHECK and the deployment's Compose service
+#                     does (curl -fsS http://127.0.0.1:<port>/health, 30 s interval, 5 s timeout, 5 retries, 60 s start period).
+#                     That check is applied to `docker run` and then verified on the RUNNING container. Needs curl in the image.
+#   --health image    the image's own HEALTHCHECK is used unchanged (the reference Dockerfiles define one); it must exist.
+#   --port N          the port the server must be configured for and answer on (default 3220). It is the image's ROWBOAT_SERVER_PORT
+#                     when the image sets that optional override, otherwise the server's built-in default (3220); the variable is
+#                     never required. An image whose configured port differs from N fails up front, before anything runs.
 #
 # Runs the candidate as a real headless server against a SYNTHETIC, disposable
 # volume: no published ports, --network none, no Docker socket, no production
@@ -14,10 +22,38 @@
 # It targets that image: the older Trixie Dockerfile.headless declares a VOLUME at .rowboat that
 # would nest an anonymous volume under the /home/rowboat mount. It is OFFLINE: it cannot validate
 # any live provider, ACP, Harbor or mailbox connectivity, and it does not.
+#
+# 2026-12-10: the health check and the port are no longer assumed from the image. The production Dockerfile has no
+# HEALTHCHECK (the Compose service owns it) and no ROWBOAT_SERVER_PORT (the server defaults to 3220), so the first version
+# of this script could not gate the real deployment without being edited on the target. The logic lives in smoke-lib.sh and
+# is covered by test-smoke-harness.sh.
 set -uo pipefail
-IMAGE=${1:?usage: rc-smoke.sh <image-tag>}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# The production health profile and default port are constants of this gate: an exported RC_* variable in the operator's shell
+# must not change what "production profile" means (only test-smoke-harness.sh overrides them, after sourcing the library).
+unset RC_HEALTH_INTERVAL RC_HEALTH_TIMEOUT RC_HEALTH_RETRIES RC_HEALTH_START_PERIOD RC_DEFAULT_PORT
+# shellcheck source=smoke-lib.sh
+. "$HERE/smoke-lib.sh"
+
+HEALTH=compose; PORT=$RC_DEFAULT_PORT; IMAGE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --health) HEALTH=${2:?--health needs compose or image}; shift 2 ;;
+    --port)   PORT=${2:?--port needs a number}; shift 2 ;;
+    -*)       echo "unknown option: $1" >&2; exit 2 ;;
+    *)        [ -z "$IMAGE" ] || { echo "only one image may be given (got $IMAGE and $1)" >&2; exit 2; }; IMAGE=$1; shift ;;
+  esac
+done
+[ -n "$IMAGE" ] || { echo "usage: rc-smoke.sh [--health compose|image] [--port N] <image-tag>" >&2; exit 2; }
+case "$HEALTH" in compose|image) ;; *) echo "--health must be compose or image" >&2; exit 2 ;; esac
+[[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$PORT" -le 65535 ] || { echo "--port must be a TCP port (1-65535, no leading zeros)" >&2; exit 2; }
+
 RUN_FLAGS=(--network none --user 10001:10001 --cpus 2 --memory 3g --cap-drop ALL --security-opt no-new-privileges
            -e ROWBOAT_TELEMETRY_DISABLED=1 -e DO_NOT_TRACK=1 --label rowboatfix=1)
+if [ "$HEALTH" = compose ]; then
+  mapfile -t HEALTH_FLAGS < <(rc_compose_health_flags "$PORT")
+  RUN_FLAGS+=("${HEALTH_FLAGS[@]}")
+fi
 NAME=rowboatfix-rc-$$
 VOL=rowboatfix_rc_data_$$
 PASS=0; FAIL=0
@@ -27,6 +63,16 @@ check() { local d=$1; shift; if "$@"; then ok "$d"; else bad "$d"; fi; }
 cleanup() { docker rm -f "$NAME" "$NAME-ctl" "$NAME-fresh" >/dev/null 2>&1; docker volume rm "$VOL" "${VOL}_ctl" "${VOL}_fresh" >/dev/null 2>&1; }
 trap cleanup EXIT
 
+echo "== health profile: $HEALTH, port $PORT"
+if rc_image_has_healthcheck "$IMAGE"; then echo "image-level HEALTHCHECK: defined"; else echo "image-level HEALTHCHECK: none (the production image has none; Compose owns it)"; fi
+# Fail fast: without these the container could never become healthy and the script would only time out after minutes.
+IMAGE_PORT=$(rc_image_effective_port "$IMAGE")
+if [ "$IMAGE_PORT" != "$PORT" ]; then bad "--port $PORT cannot match: this image is configured for $IMAGE_PORT (ROWBOAT_SERVER_PORT if it sets one, else the built-in default); pass --port $IMAGE_PORT"; echo; echo "RESULT: $PASS passed, $FAIL failed (image $IMAGE)"; exit 1; fi
+if [ "$HEALTH" = compose ]; then
+  if ! rc_image_has_curl "$IMAGE"; then bad "the Compose health check needs curl in the image, and the image has none (use --health image if the image defines its own)"; echo; echo "RESULT: $PASS passed, $FAIL failed (image $IMAGE)"; exit 1; fi
+else
+  if ! rc_image_has_healthcheck "$IMAGE" || ! rc_image_healthcheck_targets_health "$IMAGE"; then bad "--health image needs an image HEALTHCHECK that targets /health, and this image has none (use --health compose for the production profile)"; echo; echo "RESULT: $PASS passed, $FAIL failed (image $IMAGE)"; exit 1; fi
+fi
 docker volume create --label rowboatfix=1 "$VOL" >/dev/null
 # Seed a synthetic work dir with the candidate's own node: ingestion sources
 # DISABLED (the incident mitigation), one stamped email mirror, one note.
@@ -59,17 +105,17 @@ wait_healthy() { # wait_healthy [name]
   return 1
 }
 rpc() { # rpc <channel> <json-body> [auth: yes|no]  → prints "<status> <body>"
-  docker exec -e CH="$1" -e BODY="$2" -e AUTH="${3:-yes}" "$NAME" node -e '
+  docker exec -e CH="$1" -e BODY="$2" -e AUTH="${3:-yes}" -e RC_PORT="$PORT" "$NAME" node -e '
     const fs=require("fs");const dir=process.env.ROWBOAT_WORKDIR;
     const key=fs.readFileSync(dir+"/server-key","utf8").trim();
     const h={"content-type":"application/json"}; if(process.env.AUTH==="yes") h.authorization="Bearer "+key;
-    fetch("http://127.0.0.1:"+process.env.ROWBOAT_SERVER_PORT+"/rpc/"+process.env.CH,{method:"POST",headers:h,body:process.env.BODY})
+    fetch("http://127.0.0.1:"+process.env.RC_PORT+"/rpc/"+process.env.CH,{method:"POST",headers:h,body:process.env.BODY})
       .then(async r=>console.log(r.status+" "+(await r.text()).slice(0,400))).catch(e=>{console.log("ERR "+e.message);process.exit(1)})'
 }
 
 echo "== image"; docker image inspect "$IMAGE" --format 'id={{.Id}} user={{.Config.User}} revision={{index .Config.Labels "org.opencontainers.image.revision"}}'
 echo "== start #1"; start
-check "container reaches healthy" wait_healthy
+check "container reaches healthy (Docker's own status, from the $HEALTH health check)" wait_healthy
 docker logs "$NAME" 2>&1 | head -20
 
 echo "== production-compatible runtime conditions (image + running container)"
@@ -81,8 +127,6 @@ is_node22() { x node -e 'process.exit(process.versions.node.startsWith("22.")?0:
 app_dir() { [ "$(insp '{{.Config.WorkingDir}}')" = /app ] && x test -f /app/rowboat-server.cjs; }
 runs_as_10001() { [ "$(x id -u)" = 10001 ] && [ "$(x id -g)" = 10001 ]; }
 workdir_on_home() { [ "$(x printenv ROWBOAT_WORKDIR)" = /home/rowboat/.rowboat ] && insp '{{range .Mounts}}{{.Destination}} {{end}}' | grep -q '/home/rowboat '; }
-port_3220() { [ "$(x printenv ROWBOAT_SERVER_PORT)" = 3220 ] && x node -e 'fetch("http://127.0.0.1:3220/health").then(r=>r.json()).then(j=>process.exit(j.ok?0:1)).catch(()=>process.exit(1))'; }
-healthcheck_defined() { docker image inspect "$IMAGE" --format '{{json .Config.Healthcheck.Test}}' | grep -q '/health'; }
 caps_dropped() { [ "$(insp '{{.HostConfig.CapDrop}}')" = '[ALL]' ] && [ "$(x sh -c 'grep -E "^(CapBnd|CapEff):" /proc/1/status | cut -f2' | tr -d '\n')" = 00000000000000000000000000000000 ]; }
 no_new_privs() { insp '{{.HostConfig.SecurityOpt}}' | grep -q no-new-privileges && x grep -Eq 'NoNewPrivs:[[:space:]]*1' /proc/1/status; }
 two_cpus() { [ "$(insp '{{.HostConfig.NanoCpus}}')" = 2000000000 ] && x cat /sys/fs/cgroup/cpu.max | grep -q '^200000 100000'; }
@@ -101,8 +145,14 @@ check "application directory is /app (working dir /app, server bundle present)" 
 check "image user is 10001:10001" test "$(docker image inspect "$IMAGE" --format '{{.Config.User}}')" = 10001:10001
 check "the server process runs as uid 10001 / gid 10001" runs_as_10001
 check "work dir is /home/rowboat/.rowboat on the mounted /home/rowboat" workdir_on_home
-check "server port is 3220 (env, and /health answers on exactly 3220: no silent port fallback)" port_3220
-check "health check is defined by the image and targets /health" healthcheck_defined
+if [ "$HEALTH" = compose ]; then
+  check "health check of the RUNNING container is the Compose profile (curl -fsS /health on $PORT, $RC_HEALTH_INTERVAL / $RC_HEALTH_TIMEOUT / $RC_HEALTH_RETRIES retries / $RC_HEALTH_START_PERIOD start)" rc_effective_health_is_compose_profile "$NAME" "$PORT"
+else
+  check "health check of the RUNNING container is the image's own, unmodified" rc_container_uses_image_healthcheck "$NAME" "$IMAGE"
+fi
+check "port configuration is consistent: ROWBOAT_SERVER_PORT, if the image sets it, is $PORT (the built-in default is used otherwise)" rc_port_config_consistent "$NAME" "$PORT"
+check "the server answers /health on exactly $PORT" rc_server_answers "$NAME" "$PORT"
+check "no silent port fallback: the server logged that it listens on $PORT" rc_listening_log_ok "$NAME" "$PORT"
 check "all capabilities dropped (CapDrop=[ALL], empty bounding and effective sets)" caps_dropped
 check "no-new-privileges is set and in force (NoNewPrivs: 1)" no_new_privs
 check "2 CPUs enforced (NanoCpus and cgroup cpu.max)" two_cpus
@@ -122,7 +172,7 @@ check "network mode is none (no external or production contact possible)" test "
 check "no ports published" test -z "$(docker port "$NAME")"
 check "no docker socket / privileged" test "$(docker inspect -f '{{.HostConfig.Privileged}}' "$NAME")" = false
 
-H=$(docker exec "$NAME" node -e 'fetch("http://127.0.0.1:"+process.env.ROWBOAT_SERVER_PORT+"/health").then(r=>r.json()).then(j=>console.log(JSON.stringify(j)))')
+H=$(docker exec -e RC_PORT="$PORT" "$NAME" node -e 'fetch("http://127.0.0.1:"+process.env.RC_PORT+"/health").then(r=>r.json()).then(j=>console.log(JSON.stringify(j)))')
 echo "health: $H"
 check "/health identifies rowboat-server" bash -c "echo '$H' | grep -q '\"name\":\"rowboat-server\"'"
 R=$(rpc 'workspace:getRoot' '{}' no); echo "unauthenticated RPC: $R"
@@ -136,6 +186,9 @@ LOGS=$(docker logs "$NAME" 2>&1)
 check "disabled ingestion stays disabled (graph builder found nothing to process)" bash -c "! echo \"\$1\" | grep -q 'new/changed files in gmail'" _ "$LOGS"
 check "no unhandled errors / crashes in the log" bash -c "! echo \"\$1\" | grep -Eqi 'unhandledRejection|uncaught|FATAL|Cannot find module'" _ "$LOGS"
 check "container still healthy after background ticks" test "$(docker inspect -f '{{.State.Health.Status}}' "$NAME")" = healthy
+# Docker's status only turns unhealthy after RETRIES failed probes INTERVAL apart (150 s under the production profile), so a
+# server that hangs after boot would still read "healthy" here. Probe it directly as well.
+check "the server still answers /health on $PORT after the background ticks (direct probe; Docker's status lags)" rc_server_answers "$NAME" "$PORT"
 
 echo "== persistence across restart"
 docker exec "$NAME" sh -c 'printf "# marker\n\nwritten before restart\n" > "$ROWBOAT_WORKDIR/knowledge/People/Marker.md"'
