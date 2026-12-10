@@ -6,14 +6,17 @@ Generic, portable tooling (no credentials, no production data). See
 | File | Purpose |
 |---|---|
 | `Dockerfile.dev` | toolchain image (Node 22, pnpm 10.20, git ≥ 2.42); no source |
-| `run.sh`, `setup-tree.sh`, `run-tests.sh`, `full-gate.sh`, `gate-steps.sh` | run a worktree's install / focused tests / full gate in a throwaway container |
+| `run.sh`, `setup-tree.sh`, `run-tests.sh` | run a worktree's install / focused tests in a throwaway container |
+| `full-gate.sh`, `gate-steps.sh`, `gate-lib.sh` | the build/test/typecheck/lint gate in a throwaway container. **Fail-closed** (2026-12-10): exits 0 only if every step exited 0 and the gate printed its own PASS line; `gate-lib.sh` is the step runner |
+| `release-gate.sh` | the overall release gate: that gate, the candidate image build and the smoke lifecycle; exits 0 only if all three pass |
+| `test-release-gate.sh` | negative controls for the three scripts above (docker-free, seconds): an intentionally failing mandatory step must not produce a pass |
 | `ab-flake.sh` | alternate full-suite runs on two trees to compare intermittent failures |
 | `Dockerfile.headless`, `Dockerfile.headless-bookworm`, `build-rc.sh`, `rc-smoke.sh` | headless images from `git archive` of one commit (generic Trixie; production-compatible Debian 12, reconstructed from stated parameters), and their lifecycle check under a hardened runtime profile (`--health compose` = a deployment whose Compose service owns the health check, `--health image` = an image with its own) (**not** any deployment's own recipe) |
 | `smoke-lib.sh`, `test-smoke-harness.sh` | the health-check / port / `docker exec` helpers `rc-smoke.sh` uses, and their regression tests (two stub images, wrong configurations as negative controls) |
 | `check-docker-exec-stdin.sh` | flags a `docker exec` that reads stdin (heredoc, `<`, pipe, `python3 -`) without `-i` |
 | `verify-deployed-revision.sh` | read-only: compares a container's image revision label with an expected commit (`/health`'s `serverVersion` is not the build) |
 | `scenarios/scenario-c.*` | real process-kill restart of the built core during delta initialization |
-| `scenarios/scenario-i.sh` | every existing suite in both workspaces |
+| `scenarios/scenario-i.sh` | every existing suite in both workspaces (run it through the wrapper: `GATE_STEPS_FILE=scenarios/scenario-i.sh ./full-gate.sh …`) |
 | `scenarios/rollback_consume.test.ts` | run on the UNMODIFIED base against state written by the candidate |
 | `scenarios/metrics/` | identical harness for base-vs-candidate invocation counts |
 

@@ -30,7 +30,25 @@ cd ops/rowboat-fix
 `gate-steps.sh` is the gate: `npm run shared`, `spaces-client`, `core`, then
 `vitest run --maxWorkers=6`, `typecheck:core`, `lint`. **Keep `--maxWorkers`
 below the container CPU quota**: vitest otherwise spawns one worker per visible
-core and several upstream tests (5 s timeouts) fail under CPU throttling.
+core and several upstream tests (5 s timeouts) fail under CPU throttling. For the
+same reason run no other container while a gate runs.
+
+**The gate is fail-closed (2026-12-10).** Until then a failing step was printed but
+never returned, so the script (and a wrapper that reported the status of its final
+`grep`) exited 0 whatever failed: a failing typecheck produced a "successful" gate.
+`gate-lib.sh`'s `gate_step` now records each step's exit status and `gate_finish`
+decides; `full-gate.sh` exits 0 only if the container exited 0, the log carries the
+gate's own PASS line (it repeats a nonce the wrapper chose, which no step can know)
+and no step reported a failure. Steps that cannot run count as failures. Read the
+`### … => exit N` lines for what failed; the verdict is the exit status and the last
+line, `RELEASE GATE: PASS` or `FAIL`. Other lists run the same way:
+`GATE_STEPS_FILE=scenarios/scenario-i.sh ./full-gate.sh <name> <worktree>`.
+
+`release-gate.sh <repo> <commit> <base> <worktree> <tree-name>` is the overall gate:
+the gate above, `build-rc.sh` and `rc-smoke.sh`, one verdict. `test-release-gate.sh`
+holds the negative controls (a failing build, test, lint, typecheck or smoke step, a
+killed or missing step, a dead container, forged output): run it after any change to
+these scripts.
 
 ## Release-candidate image
 ```sh
