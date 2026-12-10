@@ -66,8 +66,12 @@ base; "suspected" means consistent with the evidence but not established.
   (pinned by a diagnostic test in `codex.test.ts`). OpenAI's strict structured
   outputs require every property in `required`, so a deterministic 400 is
   plausible. **Not established for the Codex backend**: no live call was
-  authorized. No schema change was made. Proposed live check: see
-  [F](F-deployment-and-rollback-runbook.md) "Owner-authorized diagnostics".
+  authorized, so it is not known that this caused the observed errors. The
+  classifier now declares both fields required-and-nullable (own commit on
+  `fix/ai-retry`, see [B](B-correction-inventory.md) §3), which removes the
+  mismatch with that documented rule; the Codex adapter is untouched. Whether
+  this resolves the production 400s is **unverified**; the live check is
+  [H](H-controlled-live-diagnostics.md) §2.
 - The failures reported for a second Codex model id (502 turns) have no
   established cause; the id may be unavailable, but the counters do not show it.
 - Partial execution: a `note_creation` turn that fails after writing notes is

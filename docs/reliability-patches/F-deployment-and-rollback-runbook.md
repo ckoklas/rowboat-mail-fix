@@ -10,12 +10,19 @@ Placeholders: `<core-container>`, `<core-image>`, `<workdir-mount>`,
 
 ## 0. Dependencies that are NOT in this repository
 - **The deployment's own image recipe.** Upstream ships no production headless
-  Dockerfile. `ops/rowboat-fix/Dockerfile.headless` is a generic,
-  upstream-equivalent recipe (node 22, `build-headless.mjs`), used only to
-  validate the candidate. The deployment's real build (base image, user,
-  entrypoint, mounts, env) must be reproduced from **its own** recipe from the
-  candidate commit and re-smoke-tested. Do not call a candidate
-  production-equivalent until that is done.
+  Dockerfile. `ops/rowboat-fix/Dockerfile.headless-bookworm` is a recipe
+  **reconstructed from the stated deployment parameters** (node:22-bookworm-slim,
+  pnpm 10.20.0, linux/amd64, `/app`, UID/GID 10001:10001, home `/home/rowboat`,
+  work dir `/home/rowboat/.rowboat`, port 3220, telemetry off) and the upstream
+  build sequence. It is **not** a copy of the deployment's Dockerfile or Compose
+  file: diff it against the real ones before shipping the image it produces
+  (`ops/rowboat-fix/Dockerfile.headless` is the older generic Trixie recipe,
+  no longer exercised by `rc-smoke.sh`). Anything the diff shows (entrypoint,
+  extra packages, env, health-check timing, read-only root, tmpfs) must be
+  reproduced and smoke-tested again. One known gap to compare: the headless
+  terminal starts `$SHELL` or `/bin/zsh` (`terminal/terminal.ts`), and the slim
+  image has `bash` but no `zsh` and sets no `SHELL`; the deployment's recipe
+  must say which it uses if the terminal is in use.
 - Other services in the deployment (Harbor and its database, identity provider,
   reverse proxies) are unaffected: `git diff --stat <base> <candidate> --
   apps/harbor` is empty.
@@ -42,8 +49,30 @@ overwrite an existing tag.
 
 ## 4. Validate the candidate image before touching production
 On a separate host or a disposable network: `ops/rowboat-fix/rc-smoke.sh
-<candidate image>` (19 checks: health, auth, restart persistence, clean stop,
-ingestion respected, positive control).
+<candidate image>`. It runs the image offline under the hardened runtime profile
+(2 CPUs, 3 GiB, all capabilities dropped, `no-new-privileges`, UID/GID 10001,
+home at `/home/rowboat`) and checks: the profile held (platform, base, user, `/app`,
+port 3220, capabilities, limits, telemetry configuration, with negative
+controls), health, auth, restart persistence, clean stop, ingestion respected
+(with a positive control) and a first boot on an empty home volume. The check
+count and results of the release image are in the annotated release tag.
+It validates nothing about live providers, ACP, Harbor or mailboxes.
+
+### Moving the exact tested image (optional, no registry)
+Build and test once, then transfer that image instead of rebuilding on the
+target (a rebuild is not bit-identical):
+```sh
+docker save rowboat-headless-fix:<sha12>-bookworm -o rowboat-<sha12>-bookworm.tar
+sha256sum rowboat-<sha12>-bookworm.tar > rowboat-<sha12>-bookworm.tar.sha256
+# transfer both files by a channel you trust, then on the target:
+sha256sum -c rowboat-<sha12>-bookworm.tar.sha256
+docker load -i rowboat-<sha12>-bookworm.tar
+docker image inspect rowboat-headless-fix:<sha12>-bookworm --format '{{.Id}}'   # must equal the recorded image id
+```
+The archive contains the application bundle and the dependency tree (no
+credentials or data), so treat it like any build artifact. Keep it outside this
+repository. The checksum proves the file arrived intact; the image id proves it
+is the tested image.
 
 ## 5. Replace only the core container
 Recreate `<core-container>` from `<candidate image>` with **identical**
@@ -169,9 +198,9 @@ These need live access and were deliberately not done:
 1. **Capture the real Graph response** for the old initialization request from
    a test mailbox (status, presence of `@odata.nextLink`/`@odata.deltaLink`,
    no tokens) to confirm defect 2 in [A](A-root-cause-and-upstream-assessment.md).
-2. **One Codex structured-output call** with the email classifier's schema
-   (optional `summary`/`draftResponse`) using a disposable account, to see
-   whether the backend rejects non-required properties under `strict: true`.
-   If it does, the smallest fixes are `strictJsonSchema: false` for the codex
-   flavor or `.nullable()` on those two fields; both change decoding
-   guarantees and need their own review.
+2. **Two Codex structured-output calls** ([H](H-controlled-live-diagnostics.md)
+   §2) using a disposable account, to see whether the backend rejects
+   non-required properties under `strict: true`. The classifier now sends the
+   required-nullable shape (probe B); a rejection of A with an acceptance of B
+   confirms the correction was the relevant one. Until then it is a documented
+   standards-compliance fix, not a verified cure for the production 400s.

@@ -9,14 +9,21 @@ tooling.
 |---|---|---:|---:|---:|---:|---:|
 | `fix/email-mirror` | 1 | 4 | 1 | +51 / −12 | 26 | 3 / +289 |
 | `fix/outlook-delta` | 3 | 1 | 0 | +558 / −56 | 394 | 3 / +1015 |
-| `fix/ai-retry` | 3 | 15 | 2 | +884 / −23 | 626 | 10 / +1318 |
-| `deployment/stable` (all) | 7 fix commits + integration | 17 | 3 | +1493 / −91 | 1046 | 17 / +3001 |
+| `fix/ai-retry` | 4 | 15 | 2 | +901 / −29 | 634 | 11 / +1544 |
+| `deployment/stable` (all) | 8 fix commits + integration | 17 | 3 | +1510 / −97 | 1054 | 18 / +3227 |
 
 **Latest correctness round** (the three P1 fixes plus the fixes from their
 independent review, added as new commits on the published branches): 3
 production files, **+237 / −65** lines (163 code-only), +706 test lines —
 `sync_outlook.ts` (+161/−57), `classify_thread.ts` (+47/−2), `sync_gmail.ts`
 (+29/−6). No new production files, dependencies or protected-path changes.
+
+**Schema and production-image round** (the latest): the classifier's
+`summary`/`draftResponse` required-nullable correction is **1 production file**,
+`classify_thread.ts` **+17 / −6** (8 code-only added lines), plus +226 test lines in
+one new file; no new production file, dependency or protected-path change.
+`ops/rowboat-fix/` gained `Dockerfile.headless-bookworm` and edits to
+`build-rc.sh` and `rc-smoke.sh` (tooling, not production code).
 
 History of the production footprint: first candidate +1009 / −50; after the
 second review and the hardening round +1291 / −61. The growth (+282 lines) is
@@ -65,7 +72,8 @@ to the knowledge-note format or graph hashing.
 ## 3. `fix/ai-retry`
 - **Production**: `models/ai-error.ts` (new), `knowledge/background_ai_backoff.ts`
   (new), `models/structured.ts` (opt-in `boundedRetry`), `knowledge/build_graph.ts`
-  (gate + failure policy), `knowledge/classify_thread.ts` (gate),
+  (gate + failure policy), `knowledge/classify_thread.ts` (gate; `summary` and
+  `draftResponse` required-and-nullable, its own commit),
   `email_labels.ts` / `email_importance_feedback.ts` (opt in).
 - **State**: new file `knowledge_graph_backoff.json` (≤200 sources, ≤20
   cooldowns; own file so graph-state saves cannot clobber it).
@@ -74,8 +82,8 @@ to the knowledge-note format or graph hashing.
   (opt-in flag). The runtime's own SDK retries are unchanged, so one failing
   quota call still costs the SDK's 3 wire attempts, once per pause.
 - **Not covered**: other background AI loops (agent notes, inline tasks, tag
-  notes, event routing, curation) are not gated; the schema-rejection
-  hypothesis is unresolved (see A).
+  notes, event routing, curation) are not gated; whether the required-nullable
+  classifier schema resolves the observed HTTP 400s is unverified (see A).
 - **Conflict risk**: medium (`build_graph.ts` call sites).
 
 ## 4. Integration commits (`deployment/stable` only)

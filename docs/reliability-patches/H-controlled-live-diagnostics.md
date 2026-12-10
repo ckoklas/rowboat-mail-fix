@@ -46,13 +46,16 @@ Script: `ops/rowboat-fix/diagnostics/codex-schema-probe.mjs` (uses the built
     "response", schema:{type:"object", properties:{a,b}, required:["a"],
     additionalProperties:false}}`;
   - **B (control)** — schema `{a: string, b: string|null}`: `required:["a","b"]`.
+    This is the shape the email classifier's `summary`/`draftResponse` now
+    send (`anyOf: [string, null]`, listed in `required`); A is the shape they
+    sent before.
 - **Expected and decisions:**
   | A | B | Conclusion / next step |
   |---|---|---|
-  | HTTP 400, message about `required`/missing `b` | 200 | **confirmed**; evaluate `strictJsonSchema:false` for the codex flavor or `.nullable()` on the classifier's `summary`/`draftResponse` as separate, reviewed changes |
-  | 200 | 200 | not the cause; keep the retry safeguards only |
+  | HTTP 400, message about `required`/missing `b` | 200 | **confirmed**: the classifier's required-nullable correction is the relevant fix (no other `generateObjectSafe` schema in the app has an optional field) |
+  | 200 | 200 | not the cause of the 400s; the correction is still standards-compliant and harmless, keep the retry safeguards |
   | 401/403/429/model error on either | — | inconclusive (credentials, quota or model): fix and rerun |
-- Do not change schema handling on the strength of the hypothesis alone.
+- The classifier correction was made on the documented OpenAI rule, not on live evidence; this probe is what would establish whether it matters for the Codex backend.
 
 Stop conditions: any unexpected output, any request to a host other than
 `graph.microsoft.com` / the Codex backend, or reaching the request cap.

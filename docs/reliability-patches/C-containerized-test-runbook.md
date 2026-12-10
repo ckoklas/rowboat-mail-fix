@@ -41,6 +41,23 @@ ops/rowboat-fix/rc-smoke.sh rowboat-headless-fix:<sha12>          # lifecycle ch
 containers. `rc-smoke.sh` runs the image with `--network none`, no published
 ports, a disposable volume and synthetic data, and removes only what it made.
 
+Production-compatible variant (Debian 12, `/app`, 10001:10001; see
+[F](F-deployment-and-rollback-runbook.md) §0 for what it is and is not):
+```sh
+BASE_IMAGE=node:22-bookworm-slim TAG_SUFFIX=-bookworm \
+  DOCKERFILE_REL=ops/rowboat-fix/Dockerfile.headless-bookworm \
+  ops/rowboat-fix/build-rc.sh <repo> <commit> <upstream-base-sha>   # platform linux/amd64, base pinned to its digest
+ops/rowboat-fix/rc-smoke.sh rowboat-headless-fix:<sha12>-bookworm
+```
+`rc-smoke.sh` runs under 2 CPUs, 3 GiB, `--cap-drop ALL`, `no-new-privileges`,
+telemetry off, with the home volume at `/home/rowboat`, and asserts the image
+and the running container match that profile (the older Trixie image declares a
+`VOLUME` at `.rowboat` that would nest under the `/home/rowboat` mount, so
+`rc-smoke.sh` targets the Bookworm image). It is offline: it proves nothing
+about live provider, ACP, Harbor or mailbox connectivity. The base image is
+pinned to its resolved digest (printed by `build-rc.sh`, recorded in the image
+label `io.rowboat-fix.base-image`) and the platform is asserted after the build.
+
 ## Mock providers
 No live service is contacted. Tests fake Microsoft Graph with a scripted
 router (`graphFetch` is spied), the model runtime (`runWhenPossible`) and the

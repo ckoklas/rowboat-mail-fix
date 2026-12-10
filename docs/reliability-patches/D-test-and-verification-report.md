@@ -235,7 +235,7 @@ dependency, lockfile or protected-path change. Cumulative vs the base: 17 files,
 ## Remaining accepted limitations (unchanged scope)
 Scheduled agents without a named provider; meeting prep and summary; per-poll
 log noise in three loops; steady-state whole-inbox pruning; knowledge-index
-optimization; the unconfirmed Codex strict-schema hypothesis; no live Graph or
+optimization; whether the (now corrected) Codex strict-schema mismatch caused the production 400s; no live Graph or
 provider evidence; the deployment's own image recipe is not in the repo.
 Specific to this round: a genuine (non-pause) classification failure is still
 skipped until restart, as before; recorded Outlook conversations beyond 200 stop
@@ -258,3 +258,87 @@ A fresh reviewer read the incremental diff (read-only). No P0.
 One test of mine was vacuous (a module-level skip set made the bounded-retry
 assertion pass trivially); it was found by the reviewer's analysis and my own
 instrumentation, given its own conversation id, and now fails on the previous code.
+
+# Final release preparation: Codex schema compatibility and production-compatible image
+
+## Schema decision: implemented (own commit on `fix/ai-retry`)
+OpenAI's strict structured outputs require every property in `required` and
+express optional values as nullable. The classifier's `summary` and
+`draftResponse` were `.optional()`, which the AI SDK sends as non-required
+properties (the existing diagnostic test in `codex.test.ts` pins that shape).
+They are now `z.string().nullable()` (required, `anyOf: [string, null]`), the
+prompt says "use null" instead of "omit", and a one-line `z.preprocess` maps an
+**omitted** key to null, so a provider that does not enforce the schema on the
+wire (OpenAI-compatible JSON mode sends no schema at all; local models) and
+leaves a field out validates exactly as before. Wrong types and missing
+`importance`/`category`/`knowledge` are still rejected. Downstream code is
+unchanged (`null`, `""` and omitted are all falsy at the two use sites). The
+Codex adapter, `structured.ts`, dependencies, state and configuration are
+untouched. The other five `generateObjectSafe` schemas have no optional fields.
+
+Evidence (`classify_thread_schema.test.ts`, 28 tests): the real serialized
+request from the actual provider adapters (codex, openai, anthropic, google,
+ollama, openrouter, aigateway) lists all five properties in `required`, types the
+two fields as nullable strings with their descriptions, and keeps
+`additionalProperties: false` / Codex `strict: true`; each field's wire schema
+equals a plain `.nullable()`'s apart from the description; the OpenAI-compatible
+request carries no schema anywhere; the real `classifyThread` → `generateObjectSafe`
+→ Codex adapter path against a stubbed endpoint covers a draft, no draft, both
+null, keys omitted, empty strings, skip-draft (a returned draft is dropped; the
+prompt asks for null) and a wrongly typed value (fail-open, unstamped, not
+silently accepted). 13 of the first 20 tests fail on the previous classifier;
+the rest are guards for behavior that had to stay.
+
+**Not claimed:** no provider was called, so this is a standards-compliance
+correction, **not** evidence that it resolves the production HTTP 400s
+([H](H-controlled-live-diagnostics.md) §2 is the check). Known effects: a
+backend that enforces the schema (e.g. Ollama's `format`) now emits both keys
+(null allowed) where it could omit them; the `rowboat` flavor is the OpenRouter
+provider (`gateway.ts`) and is covered by the openrouter case; zod floats
+(`^4.2.1`), so the wire tests are the guard against a serialization change on
+upgrade.
+
+## Regression results (Docker, network off)
+| Check | Result |
+|---|---|
+| `fix/ai-retry` gate (builds, vitest, typecheck, lint) | 119 files, 1288 tests, all steps exit 0 |
+| `deployment/stable` gate, run twice | 125 files, 1358 tests, all steps exit 0 both times |
+| Production code changed since the last full evidence | `classify_thread.ts` only (+17/−6); everything else is tests, `ops/` and docs |
+
+Not re-run, because the code they cover is untouched by this round: the
+rehearsal on a newer upstream (the selected base is deliberately not moved),
+the process-kill scenario, the rollback matrix, the metrics harness, and the
+Harbor / all-workspace suites.
+
+## Production-compatible image
+`ops/rowboat-fix/Dockerfile.headless-bookworm` is **reconstructed from the stated
+deployment parameters** (it is not the deployment's own Dockerfile or Compose
+file; see [F](F-deployment-and-rollback-runbook.md) §0 for the diff to do).
+`rc-smoke.sh` runs it offline with synthetic data under 2 CPUs, 3 GiB, all
+capabilities dropped and `no-new-privileges`, home at `/home/rowboat`, and asserts
+the profile held (platform, Debian 12, node 22, `/app`, 10001:10001, port 3220
+with no silent fallback, health check, capabilities, limits in the cgroup,
+telemetry configuration), plus the lifecycle checks and a first boot on an empty
+volume. The release image's identity and its check counts are recorded in the
+annotated release tag, not here, so this document does not depend on the
+commit it is part of.
+
+Limits of this evidence: offline, so **no live provider, ACP, Harbor or mailbox
+connectivity is validated**; the telemetry assertion is configuration-level (no
+analytics log line is produced at idle, and no PostHog key is in the environment
+or bundle); the first-boot check covers a named volume, not a bind mount owned by
+another uid; the cgroup checks assume cgroup v2.
+
+**Independent review (read-only, fresh context) of the schema commit and the ops
+files** and what changed: P1 the telemetry "control" could never pass (the image
+env is inherited) and the log line it looked for is never produced at idle:
+replaced by the configuration assertion with a probe control; P2 the older
+Trixie image's `VOLUME` nests under the new mount: `rc-smoke.sh` now targets the
+Bookworm image only; P2 the capability probe could pass vacuously: both values must
+now equal zero; P2 a comment and a test name claimed more than they asserted:
+per-field comparison with a plain `.nullable()` and a raw-body check were added;
+P2 `BASE_IMAGE` could be silently unused, the digest was not recorded and the
+platform not asserted: guard, image label and post-build check; unlabelled helper
+containers now carry the project label. The reviewer found no behavioral change
+beyond the documented ones. Lint caught one more error in the new test after the
+review; fixed before the final runs.
