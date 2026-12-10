@@ -365,6 +365,15 @@ async function saveAttachmentToDisk(messageId: string, att: GraphAttachment, dis
     }
 }
 
+/**
+ * Largest inline image baked into the HTML body as a data URL (2026-12-10). The data URL is stored in the cached snapshot and
+ * travels with every render of the message, so embedding is bounded far below AUTO_ATTACHMENT_MAX_BYTES. A bigger image is not
+ * an error: it is not embedded, stays in the attachment list with its metadata, follows the ordinary download rules for a
+ * listed attachment, and is fetched on demand when it was not downloaded.
+ */
+const INLINE_EMBED_MAX_BYTES = 2 * 1024 * 1024;
+const exceedsEmbedLimit = (size: number | undefined): boolean => typeof size === 'number' && size > INLINE_EMBED_MAX_BYTES;
+
 /** Substitute `cid:` references in the HTML body with data URLs. */
 function inlineCidImages(html: string, inlineAtts: Array<{ contentId: string; contentType: string; bytes: string }>): string {
     let rewritten = html;
@@ -449,18 +458,18 @@ async function parseConversationSnapshot(
                 if (originalHtml && hasCidImages) {
                     // The listing has no contentId (see listAttachmentMetadata). The single-attachment response that
                     // returns the bytes also carries it, so each candidate costs exactly one request.
-                    const inline = metadata.filter((a) => a.isInline && a.id && (a.contentType ?? '').startsWith('image/') && !exceedsAutoLimit(a.size));
+                    const inline = metadata.filter((a) => a.isInline && a.id && (a.contentType ?? '').startsWith('image/') && !exceedsEmbedLimit(a.size));
                     const withBytes: Array<{ contentId: string; contentType: string; bytes: string }> = [];
                     for (const att of inline) {
                         try {
                             const full = await fetchAttachment(msg.id, att.id!);
                             const cid = full?.contentId?.replace(/^<|>$/g, '').trim();
                             const referencedInHtml = !!cid && new RegExp(`cid:${cid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(originalHtml);
-                            if (referencedInHtml && decodeAttachment(full?.contentBytes, AUTO_ATTACHMENT_MAX_BYTES)) {
+                            if (referencedInHtml && decodeAttachment(full?.contentBytes, INLINE_EMBED_MAX_BYTES)) {
                                 withBytes.push({ contentId: full!.contentId!, contentType: att.contentType || 'image/png', bytes: full!.contentBytes! });
                                 embedded.add(att.id!);
                             } else if (full) {
-                                // Not embedded (no usable bytes, or nothing refers to it): it stays an attachment, and the
+                                // Not embedded (no usable bytes, too large to embed, or nothing refers to it): it stays an attachment, and the
                                 // bytes already fetched are what saveAttachmentToDisk uses instead of requesting them again.
                                 att.contentBytes = full.contentBytes ?? '';
                             }
