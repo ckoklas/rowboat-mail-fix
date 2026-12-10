@@ -5,7 +5,7 @@
 # in a subshell would be lost), every one is reported, and the last command is gate_finish (2026-12-10).
 export VITEST_MAX_WORKERS=6
 export GATE_FILTER="Test Files|Tests |FAIL|✖|error TS|passed|failed"
-export GATE_TAIL=12
+export GATE_TAIL=80
 cd apps/harbor
 gate_step "harbor: typecheck" pnpm -r typecheck
 gate_step "harbor: tests" pnpm -r test
