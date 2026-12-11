@@ -270,6 +270,8 @@ These need live access and were deliberately not done:
    standards-compliance fix, not a verified cure for the production 400s.
 
 ## 12. Harbor and the coordinated upgrade (plan — not an authorization)
+*The rehearsed migrations 067 and 078-085, the tested Core and Harbor combination and the three rollback paths are in [M](M-core-harbor-upgrade.md); the "not rehearsed" statement for 067 and 079-084 below is superseded by it.*
+
 What changed upstream and why it matters here is in [K](K-upstream-synchronization-and-harbor-upgrade.md) §4-5.
 **The core image is not independent of Harbor (corrected 2026-12-10; this section said otherwise).** A core built
 from upstream `893c923b` or later cannot read the per-space search answers of a Harbor built before the org search:

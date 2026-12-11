@@ -9,6 +9,8 @@ a Harbor built from an older tree. Test results are in
 system.
 
 ## 1. The base (2026-12-10)
+*Superseded on 2026-12-11 by the base in [M](M-core-harbor-upgrade.md) §1; this section is the record of the previous candidate.*
+
 Upstream `main` was fetched and pinned at `893c923b472ac8a09338bdc954834c6327a64ebe`
 (2026-12-10 16:38 UTC, "Merge pull request #1612 from rowboatlabs/spaces-skeleton-layout")
 and **selected unchanged**. It is 75 commits ahead of the previous base

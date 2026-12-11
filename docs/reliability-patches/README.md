@@ -21,8 +21,9 @@ authorizes a deployment.
 | [J](J-outlook-init-scalability.md) | Outlook initialization at 150k and 1M messages |
 | [K](K-upstream-synchronization-and-harbor-upgrade.md) | the upstream base, what upstream added, overlap review, database and dependency changes, whether the new core can read an older Harbor |
 | [L](L-production-log-and-version-reference.md) | what the production logs and `/health` show that is expected, and which build is running |
+| [M](M-core-harbor-upgrade.md) | the coordinated Core and Harbor upgrade to one upstream commit: the nine pending Harbor migrations rehearsed, Core and Harbor compatibility, the Harbor image build, the three rollback paths |
 
 Branches: `main` (mirror of upstream), `fix/email-mirror`, `fix/outlook-delta`, `fix/ai-retry`,
 `fix/outlook-attachment-metadata`, `fix/production-smoke-harness`, `deployment/stable` (the previous
-release candidate) and `integration/rc-20261210-893c923b` (the candidate on the newer base).
+release candidate) and `integration/rc-20261210-893c923b` (the previous candidate) and `integration/core-harbor-b7eaaa07` (the candidate for Core and Harbor together).
 Tooling: `ops/rowboat-fix/`.
