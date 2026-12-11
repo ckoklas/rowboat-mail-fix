@@ -8,8 +8,8 @@ Generic, portable tooling (no credentials, no production data). See
 | `Dockerfile.dev` | toolchain image (Node 22, pnpm 10.20, git ≥ 2.42); no source |
 | `run.sh`, `setup-tree.sh`, `run-tests.sh` | run a worktree's install / focused tests in a throwaway container |
 | `full-gate.sh`, `gate-steps.sh`, `gate-lib.sh` | the build/test/typecheck/lint gate in a throwaway container. **Fail-closed** (2026-12-10): exits 0 only if every step exited 0 and the gate printed its own PASS line; `gate-lib.sh` is the step runner |
-| `release-gate.sh` | the overall release gate: that gate, the candidate image build and the smoke lifecycle; exits 0 only if all three pass |
-| `test-release-gate.sh` | negative controls for the three scripts above (docker-free, seconds): an intentionally failing mandatory step must not produce a pass |
+| `release-gate.sh` | the overall release gate: refuses unless the tested tree IS the commit being built and is clean, then runs that gate, the candidate image build, a check that the image carries the commit, and the smoke lifecycle; exits 0 only if all pass |
+| `test-release-gate.sh`, `test-release-gate-mutants.sh` | negative controls for the scripts above (docker-free, seconds): an intentionally failing mandatory step must not produce a pass; the mutation runner breaks each script in 41 specific ways in scratch copies and requires the controls to notice (needs python3) |
 | `ab-flake.sh` | alternate full-suite runs on two trees to compare intermittent failures |
 | `Dockerfile.headless`, `Dockerfile.headless-bookworm`, `build-rc.sh`, `rc-smoke.sh` | headless images from `git archive` of one commit (generic Trixie; production-compatible Debian 12, reconstructed from stated parameters), and their lifecycle check under a hardened runtime profile (`--health compose` = a deployment whose Compose service owns the health check, `--health image` = an image with its own) (**not** any deployment's own recipe) |
 | `smoke-lib.sh`, `test-smoke-harness.sh` | the health-check / port / `docker exec` helpers `rc-smoke.sh` uses, and their regression tests (two stub images, wrong configurations as negative controls) |
@@ -20,8 +20,8 @@ Generic, portable tooling (no credentials, no production data). See
 | `scenarios/scenario-i.sh` | every existing suite in both workspaces (run it through the wrapper: `GATE_STEPS_FILE=scenarios/scenario-i.sh ./full-gate.sh …`) |
 | `scenarios/rollback_consume.test.ts` | run on the UNMODIFIED base against state written by the candidate |
 | `scenarios/harbor-compat.sh`, `scenarios/harbor-compat-probe.mjs` | can THIS tree's core read an older Harbor? Starts Harbors built from other trees (dev mode, in memory, offline), walks every seedable GET route of the new protocol and validates each answer with the new contract schemas, as `SpacesClient` does; classifies each route same / absent / BREAKING |
-| `scenarios/protocol-contract-diff.mjs` | the same question read statically for EVERY route (any method) and the live event frames: old versus new protocol schemas, classified by direction |
-| `test-harbor-compat.sh` | docker-free controls for the probe's classifier |
+| `scenarios/protocol-contract-diff.mjs`, `scenarios/contract-diff-lib.mjs` | the same question read statically for EVERY route (any method) and the live event frames: old versus new protocol schemas, classified by direction; what a JSON Schema cannot say (refinements, transforms, checks in code) is not detected, and the tool says so |
+| `test-harbor-compat.sh`, `scenarios/test-contract-diff.mjs` | docker-free controls for the probe's classifier and for the contract comparison (hand-written schemas: blind spots, both directions) |
 | `scenarios/metrics/` | identical harness for base-vs-candidate invocation counts |
 
 Run the scripts from this directory. Never run global `docker * prune`.
