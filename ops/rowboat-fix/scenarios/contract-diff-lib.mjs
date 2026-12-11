@@ -9,11 +9,13 @@
 // side 'request': what the NEW core sends must satisfy the OLD schema (an old Harbor reading a new core).
 //   breaking: a property the old schema requires that the new one dropped, a type change, more values or variants than the old
 //   one allows, a loosened bound.
-// Handled: properties and required, enum and const, type, string/number/array bounds, pattern and format, array items, tuple
+// Handled: properties and required, enum and const, type, string/number/array/object bounds, multipleOf, uniqueItems, pattern and
+// format, propertyNames, array items, tuple
 // items (prefixItems), record values (additionalProperties as a schema), anyOf/oneOf/allOf (variants matched by their
 // discriminator constant where there is one, by position otherwise), and local $ref into $defs (cycles are cut at a depth limit).
 // NOT represented in JSON Schema, therefore NOT detected: refinements and transforms (`.refine`, `.transform`), default values,
-// custom error messages, and anything a Harbor checks in code rather than in its schema.
+// custom error messages, whether an object is strict or strips unknown keys (zod emits `additionalProperties: false` for both in
+// its output mode), and anything a Harbor checks in code rather than in its schema.
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const MAX_DEPTH = 14;
 
@@ -47,17 +49,19 @@ export function diffSchemas(oldDoc, newDoc, side) {
       if (removed.length) emit(narrowerIsBreaking ? 'breaking' : 'note', path, `values removed: ${removed.join(', ')}`);
     }
     if (('const' in a || 'const' in b) && a.const !== b.const) emit('breaking', path, `const ${JSON.stringify(a.const)} -> ${JSON.stringify(b.const)}`);
-    for (const k of ['minLength', 'minimum', 'exclusiveMinimum', 'minItems']) {
+    for (const k of ['minLength', 'minimum', 'exclusiveMinimum', 'minItems', 'minProperties']) {
       if (a[k] === b[k]) continue;
       const tighter = (b[k] ?? -Infinity) > (a[k] ?? -Infinity);
       emit((side === 'response' ? tighter : !tighter) ? 'breaking' : 'note', path, `${k} ${a[k]} -> ${b[k]}`);
     }
-    for (const k of ['maxLength', 'maximum', 'exclusiveMaximum', 'maxItems']) {
+    for (const k of ['maxLength', 'maximum', 'exclusiveMaximum', 'maxItems', 'maxProperties']) {
       if (a[k] === b[k]) continue;
       const tighter = (b[k] ?? Infinity) < (a[k] ?? Infinity);
       emit((side === 'response' ? tighter : !tighter) ? 'breaking' : 'note', path, `${k} ${a[k]} -> ${b[k]}`);
     }
     if (a.pattern !== b.pattern) emit('breaking', path, `pattern ${a.pattern} -> ${b.pattern}`);
+    for (const k of ['multipleOf', 'uniqueItems']) if (JSON.stringify(a[k]) !== JSON.stringify(b[k])) emit('breaking', path, `${k} ${JSON.stringify(a[k])} -> ${JSON.stringify(b[k])}`);
+    if (isObj(a.propertyNames) && isObj(b.propertyNames)) walk(a.propertyNames, b.propertyNames, `${path}{names}`, depth + 1);
     if (a.format !== b.format) emit('breaking', path, `format ${a.format} -> ${b.format}`);
 
     if (isObj(a.properties) || isObj(b.properties)) {

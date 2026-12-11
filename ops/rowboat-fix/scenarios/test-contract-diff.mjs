@@ -25,6 +25,13 @@ t('a $ref\'d type gains a required property', { properties: { x: { $ref: '#/$def
   { properties: { x: { $ref: '#/$defs/X' } }, required: ['x'], $defs: { X: obj({ a: str, b: str }, ['a', 'b']) } }, 'response', 'breaking', 'REQUIRED');
 t('a nullable (positional union with null) becomes non-null', { anyOf: [str, { type: 'null' }] }, { anyOf: [str, str] }, 'response', 'breaking', 'type');
 
+console.log('== constraints a first version did not look at');
+t('multipleOf changes', { type: 'number', multipleOf: 5 }, { type: 'number', multipleOf: 10 }, 'response', 'breaking', 'multipleOf');
+t('uniqueItems is added', { type: 'array', items: str }, { type: 'array', items: str, uniqueItems: true }, 'response', 'breaking', 'uniqueItems');
+t('minProperties is tightened', { type: 'object', minProperties: 1 }, { type: 'object', minProperties: 3 }, 'response', 'breaking', 'minProperties');
+t('maxProperties is loosened: the new core may send more keys', { type: 'object', maxProperties: 3 }, { type: 'object', maxProperties: 9 }, 'request', 'breaking', 'maxProperties');
+t('propertyNames change', { type: 'object', propertyNames: { pattern: '^[a-z]+$' } }, { type: 'object', propertyNames: { pattern: '^[A-Z]+$' } }, 'response', 'breaking', 'pattern');
+
 console.log('== response direction (a new core reading an old Harbor)');
 t('identical schemas: nothing', obj({ a: str }, ['a']), obj({ a: str }, ['a']), 'response', 'none');
 t('an optional property added: a note only', obj({ a: str }, ['a']), obj({ a: str, b: str }, ['a']), 'response', 'note');
