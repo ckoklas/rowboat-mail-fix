@@ -12,8 +12,10 @@
 #   gate_fail "smoke" "image build failed"   # register a failed step without running anything (a skipped mandatory step)
 #   gate_finish                              # MUST be the last command: its status is the script's status
 #
-# gate_step itself always returns 0, so a failing step never aborts the later ones (every failure is reported once) and
-# `set -e` cannot hide one. The verdict is gate_finish's. A script that exits early, is killed or never reaches
+# gate_step itself always returns 0, so a failing step never aborts the later ones (every failure is reported once). A step
+# is an external command (or a builtin such as `true`): a step with no command, which is what an unquoted empty variable
+# produces, is a FAILURE, and a shell function is refused, because bash switches `errexit` off inside anything called as
+# `cmd || …` and a function's inner failures would pass (use `bash -c '…'` for compound steps). The verdict is gate_finish's. A script that exits early, is killed or never reaches
 # gate_finish prints no PASS line, and the wrapper (full-gate.sh) treats that as a failure.
 #
 # GATE_NONCE (set by the wrapper, absent when used by hand) is repeated on the PASS line, so that output printed by a
@@ -22,7 +24,10 @@ GATE_STEPS_RUN=0
 GATE_FAILED=()
 
 gate_step() { # gate_step <name> <command...>
-  local name=$1; shift
+  local name=${1:-}; shift || true
+  [ -n "$name" ] || { gate_fail "(unnamed step)" "gate_step needs a name"; return 0; }
+  if [ "$#" -eq 0 ] || [ -z "${1:-}" ]; then gate_fail "$name" "no command was given"; return 0; fi
+  if [ "$(type -t "$1")" = function ]; then gate_fail "$name" "a shell function cannot be a step: its failures would be masked; use bash -c"; return 0; fi
   local out rc=0
   out=$(mktemp) || { gate_fail "$name" "could not create a temporary file"; return 0; }
   echo "### $name"
