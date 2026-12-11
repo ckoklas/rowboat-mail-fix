@@ -406,3 +406,165 @@ servers, multi-instance Harbor, and loading the exported image on another Docker
 engine. A newer-upstream rehearsal was deliberately not repeated (the base is
 frozen).
 
+# Integration candidate on upstream `893c923b` (2026-12-10)
+Everything below ran in disposable containers, network off after dependencies were installed, on synthetic
+data, with the same toolchain image as above. Nothing touched a production system, a real mailbox or a provider.
+The candidate is `integration/rc-20261210-893c923b` ([K](K-upstream-synchronization-and-harbor-upgrade.md) §1). The sections
+above this one describe earlier candidates and bases; their numbers are not updated.
+**The image built from the final commit and its smoke result are not recorded here:** an image cannot record the
+commit that contains this document, so they are reported with the branch.
+
+## Summary
+| Check | Result |
+|---|---|
+| Core gate (builds, vitest, typecheck, lint) | pass: 127 files, **1474 / 1474** tests |
+| Same suites on the **unmodified** upstream commit (control) | pass: every workspace, no failure of any kind |
+| Release gate negative controls | 93 / 93; 41 of 41 mutations of the gate scripts caught (`test-release-gate-mutants.sh`, reproducible); a real container with an intentionally failing step fails the gate (log kept) |
+| Process kill during delta initialization (scenario C) | pass: killed (137) after page 3, restart resumes at page 3, usable cursor |
+| Rollback matrix (scenario G): state written by the candidate, read by an **unmodified** older build | pass 7 / 7 on `62a5f2cd` (the retained rollback image's source) and 7 / 7 on `23968a38` |
+| Metrics harness, candidate against the unmodified upstream commit | the defects are still there upstream, the corrections still remove them (below) |
+| Retirement test: the corrections' tests on the unmodified upstream commit | 195 fail, 94 cannot load, 43 pass: nothing is superseded |
+| Harbor compatibility, both directions, both older builds | forward (new core, older Harbor): one breaking contract, per-space search, 28 and 29 answers validated; reverse (older core, new Harbor): none on routes, one event variant ignored by older clients; K §5 |
+| Smoke-harness regression tests, existing | 104 / 104 |
+| Every suite of both workspaces on the candidate | pass after a test-only timeout fix (first run: one of our own timing-marginal tests failed and the gate said so) |
+
+## Core gate
+`ops/rowboat-fix/full-gate.sh` (fail-closed, see below): shared, spaces-client and core builds, `vitest run
+--maxWorkers=6`, `typecheck:core`, lint: all exit 0, verdict `RELEASE GATE: PASS`. 127 test files (111 on the
+unmodified upstream commit; +16 files of the corrections), 1474 tests (1163 on the unmodified commit), none
+skipped. By area, from the per-file results:
+| Area | Files | Tests |
+|---|---:|---:|
+| Outlook attachments | 1 | 103 |
+| Outlook sync (delta, recovery, scale, mirror, classification recovery, base, calendar) | 7 | 64 |
+| Gmail (rate limit, sync, classification recovery) | 3 | 51 |
+| Email mirror and classification stamps | 2 | 15 |
+| Background AI: retry, cooldown, deferral, classifier schema, structured output, Codex, headless | 9 | 145 |
+| End-to-end reliability scenarios (synthetic mailbox, replays, restarts, quota) | 1 | 10 |
+| All other core suites | 104 | 1086 |
+The upstream `chatgpt-auth` sign-out tests, which timed out intermittently on the previous base, pass (the fix
+`bb8696349` is in this base).
+
+## Release gate correctness (the reported defect)
+**Defect.** The gate runner printed each step's exit code but never returned it, and the wrapper reported the status of
+a final `grep`, so a failing typecheck produced a successful gate (found on 2026-12-10 by reading the step lines).
+**Correction** (`ops/rowboat-fix/gate-lib.sh`, `full-gate.sh`, `gate-steps.sh`, `release-gate.sh`; C). **Evidence**
+(`test-release-gate.sh`, docker-free):
+- 93 / 93 controls over the real scripts (66 at first; the review below added the rest): each mandatory step (three builds, vitest, typecheck, lint) failing alone fails
+  the gate and the other five still report; a step that exits 3, is not found (127) or is killed (137) fails; a step that
+  prints success but exits 1 fails; forged PASS lines, a runner that appends its own PASS line, an early `exit 0`, an
+  empty steps file, a dead container (exit 125), a container that exits 0 without running anything, and a genuine PASS line
+  followed by a failing container exit or a contradictory log all fail; the release gate's truth table (gate, image build,
+  smoke) passes only when all three pass, a smoke step that cannot run because the image did not build counts as failed,
+  and an end-to-end run with only `typecheck:core` failing fails the release gate. A control reproduces the defect with the
+  legacy runner (exit 0 although lint exited 1).
+- 41 mutations of the gate scripts, run by `test-release-gate-mutants.sh` in scratch copies (finish ignoring failures, a step
+  not recording its status, zero steps passing, a masked exit code, a step with no command or a shell function accepted, the
+  wrapper skipping its PASS, container-exit or contradiction checks or accepting a forged line or a constant nonce or a container
+  that is not offline, a step run raw or softened with a flag, a step dropped, no `gate_finish`, a scenario step in a subshell,
+  smoke, build or gate results ignored, a skipped smoke counted as a pass, an unknown commit accepted, a tested tree at another
+  commit or dirty or not a checkout, an image revision not compared, a wrong base, tag, recipe or smoke profile): **all 41
+  caught**. Seven survivors of the first version of the controls (found by the review) and three that hid behind a later check were
+  each turned into a specific assertion.
+- **A real container**, not the stand-in: a steps file with an intentionally failing step run through the real `run.sh`
+  produced `### GATE FAIL`, `container-exit=1`, `RELEASE GATE: FAIL` and wrapper exit status 1; the same path with passing steps
+  produced `RELEASE GATE: PASS` and exit status 0 (the wrapper's own output and statuses are kept in the evidence logs).
+- **The overall gate is bound to what it builds** (added after the review): `release-gate.sh` refuses unless the tested tree is a
+  git checkout of the commit being built with no modified, deleted or untracked file, and requires the built image's revision label
+  to equal that commit before any smoke test runs on it.
+- The gate then caught a real failure the old one would have missed: see "Every suite of both workspaces".
+
+## Scenario C: real process kill
+The built core was killed (SIGKILL, exit 137) after page 3 of delta initialization. The state held `enumerating`,
+resume at page 3; the restart's first request was page 3, no earlier page was repeated, and the final state has a usable
+cursor and no checkpoint.
+
+## Scenario G: rollback matrix
+The candidate produced the six fixture states of the matrix (interrupted initialization with a quota pause, completed
+initialization, a pending conversation with new mail, a provider cooldown, a blocked inbox, recovered); an **unmodified**
+older build opened a copy of each. `62a5f2cd` (the source of the retained rollback image, v1.1.4): 7 / 7. `23968a38`: 7 / 7.
+Readable, no crash, unknown fields preserved, a completed cursor continues incrementally, nothing requeued; the rows
+of F §10 that need an operator action are unchanged. The persisted formats of the candidate are those of
+`deployment/stable` (`email/store.ts` and every state writer are byte-identical to the accepted lineage; the attachment
+correction adds files and mirror lines only, B §6), so rolling back to `deployment/stable` reads state it wrote itself,
+and the attachment compatibility experiment of 2026-12-10 (G) covers the one addition.
+
+## Metrics: the defects remain upstream
+The same harness on both trees (invocation counts, mocked providers; `ops/rowboat-fix/scenarios/metrics/`):
+| Scenario | Unmodified upstream `893c923b` | Candidate |
+|---|---:|---:|
+| Full sync passes, 10 cycles, unchanged mailbox | 10 | 1 |
+| Mirror rewrites / `classified_at` changes | 45 / 45 | 0 / 0 |
+| Note-creation turns | 50 | 5 |
+| Model calls during ~50 min of quota exhaustion, 12 pending sources | 2400 | 1 |
+| Model calls in the 5 minutes after a restart | 240 | 0 |
+| Model calls in 20 min on a deterministic invalid schema | 960 | 4 |
+| Wire attempts on HTTP 400 / 401 / 429-non-retryable | 2 / 2 / 2 | 1 / 1 / 1 |
+| Wire attempts on 429 / 503 the SDK may retry | 6 / 6 | 3 / 3 |
+
+## Retirement test
+(E: a correction is superseded only when its tests pass on upstream code without it.) The 19 test files of the
+corrections were copied into a clean checkout of `893c923b` and run: 332 tests. **195 fail; 94 cannot run because the
+production module does not exist upstream** (`background_ai_backoff`, `ai-error`, `markdown_mirror`); **43 pass**, which
+are assertions of behavior that must not change (one whole file, `codex.test.ts`, 11 tests; part of others). Nothing is
+superseded.
+
+## Every suite of both workspaces (scenario I)
+Harbor (typecheck, `agent-runtime` 6 files / 224 tests, `server` 103 files / 1322 tests with 1 skipped) and
+`apps/x` (shared, spaces-client, core, client, server, renderer, mobile; all-package typecheck; lint) through the
+fail-closed wrapper.
+- **Unmodified upstream commit (the control): pass**, all five steps: shared 23 files / 273 tests, spaces-client 11 / 98,
+  core 111 / 1163, server 5 / 30, renderer 253 / 2173, mobile 4 / 73. **No pre-existing failure** exists at this
+  commit; the two renderer tests that hard-coded a 2026-12-10 date on the previous base pass.
+- **Candidate, first run: the gate failed**, correctly: one core test, `sync_outlook_scale.test.ts` "after the wait,
+  exactly one fresh attempt is made", timed out at 5000 ms (the old runner would have reported the run as passed; the core-only gate
+  had passed on the same tree, and had once failed on this same case under contention). It is a weakness of **our own
+  test**, not of upstream: the case takes 4.7 s on an idle machine, and on one CPU 2.2 s to 7.2 s, where it failed in 3 of 4 runs. Two
+  more cases of ours ran at 3.9 s and 2.6 s. **Fix (test-only):** an explicit 30 s limit in those three files. At **half a CPU**
+  the unfixed file fails deterministically ("timed out in 5000ms", 5.8 s) and the fixed file passes **in 6.1 s**, longer than the old
+  limit, which is the direct evidence that the limit is what changed the result. The published `fix/outlook-delta` carries the same
+  marginal test and is unchanged.
+- **Candidate, after the fix: pass**, all five steps, verdict `RELEASE GATE: PASS`: Harbor typecheck, Harbor `agent-runtime` 6 files /
+  224 tests and `server` 103 files / 1322 tests (1 skipped, as on the control); shared 23 / 273, spaces-client 11 / 98, **core 127 /
+  1474** (the control's 111 / 1163 plus the corrections' 16 files and 311 tests), server 5 / 30, renderer 253 / 2173, mobile 4 / 73;
+  all-package typecheck and lint exit 0. (A first attempt of this re-run was killed by a restart of the machine and its Docker
+  daemon, container exit 125 "unexpected EOF"; it is an interruption, not a result, and the run was repeated in full.)
+
+## Harbor compatibility
+Two independent methods, both directions, both older builds: K §5. Forward, 60 probe rows (56 GET routes and 4 extra checks): 28
+answers validated on both Harbors against `62a5f2cd` and 29 against `85940ad8` (4 more were identical refusals, 19 rows could not be
+seeded); the static diff finds one breaking route (2 properties) among 160 shared routes. Reverse: 31 and 32 answers validated, 0
+breaking routes. The tools have their own controls: `test-harbor-compat.sh` 18 / 18 and `scenarios/test-contract-diff.mjs` 25 / 25
+(nine mutations of the comparison caught); a tree diffed against itself reports no difference over 174 routes (log kept); the
+control run against the new Harbor validates every answer it can.
+
+## Existing tooling regression tests
+`test-smoke-harness.sh` (the smoke harness against stub images with wrong configurations as negative controls): 104 / 104,
+shellcheck and the python3 heredoc case skipped (not installed).
+
+## Independent review
+A fresh reviewer, given the requirements and the evidence locations but not my conclusions, read the branch read-only and without
+containers: provenance, the gate, the compatibility tools, the documents, public-repo hygiene.
+- **No P0** on code, provenance, the gate or secrets. All 15 replayed commits carry the same diff as their published origin; the
+  17-file, +1663 / −125 footprint recomputes; the 66 gate controls and 10 probe controls ran; no secret, hostname, address or private
+  path was added.
+- **P1, all resolved:** (1) the documents said the corrections add no persisted format, but they add one work-directory file, optional
+  `sync_state.json` fields and a marker file, now disclosed (K §4, B §7); (2) the release gate did not tie the tested tree to the built
+  commit: `release-gate.sh` now refuses any other tree and checks the image's revision label; (3) the Harbor conclusions: a release-blocker
+  section was added (K §5.1), the reverse direction was run for both older cores, a second caller of the per-space search (the Huddle's
+  `search_space`) and the fact that the Slack channels are not served by the headless server were corrected; (4) the compatibility
+  tools had blind spots and overstated counts: the comparison was rebuilt and tested, the counts now say how many answers were
+  validated (28 and 29, not 32 and 33); (5) statements about which release a deployment runs were neutralised.
+- **P2, resolved:** `gate_step` with no command or a shell function; the unreproducible "20 of 20" claim (41, in the repository); the
+  default recipe that could not pass; assertions on arguments, the offline flag and the nonce; the upgrade/rollback script's identical-image
+  guard and what its "writes a note" means; stale counts and statements (five documents, `yauzl`, the RPC channel, the self-diff log).
+- **Left as accepted:** the attachment correction processes inline-only messages and starts attachment downloading, and the classifier
+  correction changes the prompt text for required-nullable fields: accepted scope of the earlier rounds, unchanged here.
+
+## Not established / not executed
+- **Live providers, Microsoft Graph, ACP, a deployed Harbor, mailboxes, Huddle audio**: not touched; every result above
+  is a simulation or a mock. The prepared live diagnostics (H) were not run.
+- **The source commit of the Harbor a deployment runs** is not known to this repository; K §5 covers `62a5f2cd` and `85940ad8` and
+  makes confirming it a release blocker (K §5.1).
+- **Harbor migrations 067 and 079-084** were read, not run on PostgreSQL (F §12).
+- The Harbor probe reaches 41 of 60 GET routes; the static diff covers all of them (K §5).

@@ -1,8 +1,11 @@
 # Reliability patches for a self-hosted Rowboat
 
-Three narrowly scoped, independently retireable corrections to upstream
-Rowboat (Apache-2.0), kept as separate branches and combined on
-`deployment/stable` for owner review. Nothing here authorizes a deployment.
+Narrowly scoped, independently retireable corrections to upstream Rowboat
+(Apache-2.0): email mirror idempotency, Outlook delta synchronization and recovery,
+background AI retry and cooldown (with the required-nullable classifier schema), and
+Outlook attachment handling. They are kept as separate branches and combined, on one
+clean upstream commit, in an integration candidate for owner review. Nothing here
+authorizes a deployment.
 
 | Doc | Contents |
 |---|---|
@@ -16,8 +19,10 @@ Rowboat (Apache-2.0), kept as separate branches and combined on
 | [H](H-controlled-live-diagnostics.md) | prepared (not run) live diagnostics: Graph response, Codex schema |
 | [I](I-background-ai-coverage.md) | which background AI services honor the cooldown |
 | [J](J-outlook-init-scalability.md) | Outlook initialization at 150k and 1M messages |
-| [K](K-upstream-synchronization-and-harbor-upgrade.md) | the frozen upstream base, what upstream added, overlap review, the Harbor upgrade |
+| [K](K-upstream-synchronization-and-harbor-upgrade.md) | the upstream base, what upstream added, overlap review, database and dependency changes, whether the new core can read an older Harbor |
 | [L](L-production-log-and-version-reference.md) | what the production logs and `/health` show that is expected, and which build is running |
 
-Branches: `main` (mirror of upstream), `fix/email-mirror`, `fix/outlook-delta`,
-`fix/ai-retry`, `deployment/stable`. Tooling: `ops/rowboat-fix/`.
+Branches: `main` (mirror of upstream), `fix/email-mirror`, `fix/outlook-delta`, `fix/ai-retry`,
+`fix/outlook-attachment-metadata`, `fix/production-smoke-harness`, `deployment/stable` (the previous
+release candidate) and `integration/rc-20261210-893c923b` (the candidate on the newer base).
+Tooling: `ops/rowboat-fix/`.

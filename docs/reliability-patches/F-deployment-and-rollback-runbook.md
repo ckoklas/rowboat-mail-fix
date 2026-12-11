@@ -19,8 +19,9 @@ Placeholders: `<core-container>`, `<core-image>`, `<workdir-mount>`,
   generic reference recipes only. The image identity, archive checksum and the
   Dockerfile diff are recorded in the owner's local release manifest, not here.
 - Other services in the deployment (Harbor and its database, identity provider,
-  reverse proxies) are unaffected: `git diff --stat <base> <candidate> --
-  apps/harbor` is empty.
+  reverse proxies) are not changed by the corrections: `git diff --stat <base> <candidate> --
+  apps/harbor` is empty. They are **not independent of the upstream base the candidate is
+  built on**: a newer base changes what the core expects of Harbor (section 12, K §5).
 
 ## 1. Preconditions
 1. Record what is running: image tag **and id**, source commit, container
@@ -269,14 +270,21 @@ These need live access and were deliberately not done:
    standards-compliance fix, not a verified cure for the production 400s.
 
 ## 12. Harbor and the coordinated upgrade (plan — not an authorization)
-What changed upstream and why it matters here is in [K](K-upstream-synchronization-and-harbor-upgrade.md).
-The core image does **not** depend on Harbor, a client, or the order of upgrades;
-Harbor is needed only for scheduled wake-ups and the Team map.
+What changed upstream and why it matters here is in [K](K-upstream-synchronization-and-harbor-upgrade.md) §4-5.
+**The core image is not independent of Harbor (corrected 2026-12-10; this section said otherwise).** A core built
+from upstream `893c923b` or later cannot read the per-space search answers of a Harbor built before the org search:
+per-space Spaces search fails until that Harbor is upgraded. Everything else that could be probed works against a
+Harbor built from `62a5f2cd` or `85940ad8`, and the features that need a newer Harbor (org search, huddle tools,
+Slack import, Team map, scheduled wake-ups) are absent until it is upgraded. The reverse direction has no such
+break: an older core (the previous candidate's, or `62a5f2cd`'s) reads every route of the new Harbor (one new live event is
+ignored). The source commit of the Harbor a deployment runs is not known to this repository and must be confirmed by the
+operator before a core built from `893c923b` is deployed (K §5.1).
 
-**Order (from the tested compatibility, not assumed).** (1) Backups. (2) The core
-image, with ingestion still paused, on its own. (3) Harbor, as a separate step.
-(4) Desktop/web clients last: a *new* renderer against an *old* Harbor shows a
-failing Team map (404) on every refresh, the reverse is harmless. Upgrade no
+**Order (from the tested compatibility, not assumed).** (1) Backups. (2) If per-space search is used: **Harbor
+first, as a separate step** (an older core reads the new Harbor), then the core image, with ingestion still
+paused. If it is not used, the core image on its own is acceptable and Harbor can follow whenever the owner wants
+wake-ups, the org search or the Team map. (3) Desktop/web clients last: a *new* renderer against an *old* Harbor
+shows a failing Team map and a failing org search (404) on every refresh, the reverse is harmless. Upgrade no
 client before its Harbor.
 
 **Backups (verify each).**
@@ -293,7 +301,10 @@ client before its Harbor.
   was done.
 
 **Harbor cutover facts.** Migrations apply **at process start with no opt-out**,
-so the moment the new Harbor starts on the production database 078 is applied.
+so the moment the new Harbor starts on the production database every pending migration is applied: 078 and,
+from the 2026-12-10 base, 067 (inserted in the middle of the list) and 079-084 (K §4). 083 and 084 build indexes
+on **existing** tables (`agent_connection_threads`, `memberships`) without `CONCURRENTLY`: writes to those tables
+wait for the build, whose length depends on their size.
 Run exactly one instance (upstream's stated limit; see K for the concurrent-claim
 observation). Wake-ups stay inert until an entry is saved with the flag and a
 space-agent model is configured; **to keep them off at first, do not configure the
@@ -301,14 +312,17 @@ space-agent model** (`HARBOR_BILLING_*` / `HARBOR_SPACE_AGENT_MODEL_*`).
 
 **Rollback.**
 - *Core image:* as sections 3 and 10; unchanged by this release.
-- *Harbor image:* the previous image starts on the migrated database and serves
+- *Harbor image:* for 078 the previous image starts on the migrated database and serves
   every read and write tested (disposable PostgreSQL 18, real previous image;
   results in D). The new tables **remain**; they are empty unless wake-ups were
   used, and the previous code ignores them and does not block deleting a space.
+  **Migrations 067 and 079-084 were not rehearsed**: do that on a disposable copy of a
+  database restored from the production dump before any cutover.
 - *Schema:* there is no down-migration and none should be written. Restoring the
   pre-upgrade dump is the only schema rollback, and it loses everything written
-  since; dropping the two tables by hand is possible but only worthwhile after
-  confirming nothing uses them.
+  since; dropping the new tables by hand is possible but only worthwhile after
+  confirming nothing uses them (082 renames and alters tables that 079-081 create, so
+  they must be dropped or kept as a set).
 - *Effects that outlive a rollback:* wake-ups that already ran (messages posted,
   model spend, apps read, other agents mentioned). The flag stays in the entry's
   data while the rule rows are not maintained by the old code, so rules and entries
