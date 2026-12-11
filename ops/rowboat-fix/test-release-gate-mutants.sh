@@ -46,10 +46,13 @@ M = [
  ("R4 an unknown commit is accepted",         "release-gate.sh", 'FULL=$(git -C "$REPO" rev-parse --verify -q "$COMMIT^{commit}") || refuse "commit $COMMIT is not in $REPO"', 'FULL=$COMMIT'),
  ("R5 a build failure is ignored",            "release-gate.sh", 'gate_step "candidate image build" "$BUILD"', "gate_step \"candidate image build\" bash -c '\"$@\" || true' _ \"$BUILD\""),
  ("R6 a skipped smoke counts as a pass",      "release-gate.sh", '  gate_fail "smoke lifecycle" "the candidate image did not build, so it cannot be smoke-tested"', '  GATE_STEPS_RUN=$((GATE_STEPS_RUN + 1))'),
- ("R7 the tested tree may be at another commit", "release-gate.sh", '[ "$WT_HEAD" = "$FULL" ] || refuse', ':  || refuse'),
- ("R8 uncommitted changes are accepted",      "release-gate.sh", '[ -z "$DIRTY" ] || refuse', ': || refuse'),
- ("R9 a tree that is not a git checkout is accepted", "release-gate.sh", 'WT_HEAD=$(git -C "$WT" rev-parse --verify -q HEAD 2>/dev/null) || refuse "the tested tree $WT is not a git checkout"', 'WT_HEAD=$FULL'),
- ("R10 untracked files are ignored",          "release-gate.sh", '--untracked-files=all', '--untracked-files=no'),
+ ("R7 the commit is not what is exported (HEAD is)", "release-gate.sh", 'git -C "$REPO" archive "$FULL"', 'git -C "$REPO" archive HEAD'),
+ ("R8 the repository itself is tested, not the export", "release-gate.sh", '"$FULL_GATE" "$NAME" "$EXPORT" "$LOG"', '"$FULL_GATE" "$NAME" "$REPO" "$LOG"'),
+ ("R9 a failed export is ignored",            "release-gate.sh", '|| refuse "could not export the commit $FULL"', '|| true'),
+ ("R10 an empty export is accepted",          "release-gate.sh", '[ -n "$(ls -A "$EXPORT")" ] || refuse "the export of the commit is empty"', ':'),
+ ("R18 the export is not removed",            "release-gate.sh", "trap 'rm -rf \"$EXPORT\"' EXIT", ':'),
+ ("R20 no base image is requested by default", "release-gate.sh", 'export BASE_IMAGE=${BASE_IMAGE-node:22-bookworm-slim}', 'export BASE_IMAGE=${BASE_IMAGE-}'),
+ ("G9 eval, source and similar are accepted as steps", "gate-lib.sh", 'case "$1" in eval|source|.|exec|builtin|command)', 'case "$1" in zzzz-never)'),
  ("R11 the image revision is not compared",   "release-gate.sh", 'if [ "$REV" = "$FULL" ]; then', 'if true; then'),
  ("R12 the build gets a wrong base",          "release-gate.sh", '"$BUILD" "$REPO" "$FULL" "$BASE"', '"$BUILD" "$REPO" "$FULL" "$FULL"'),
  ("R13 the tag is truncated",                 "release-gate.sh", '${FULL:0:12}${TAG_SUFFIX}', '${FULL:0:7}${TAG_SUFFIX}'),
@@ -57,9 +60,18 @@ M = [
  ("R15 the smoke tests another tag",          "release-gate.sh", '"$SMOKE" ${SMOKE_ARGS:---health compose} "$TAG"', '"$SMOKE" ${SMOKE_ARGS:---health compose} latest'),
  ("R16 the default recipe is the Trixie reference image", "release-gate.sh", 'ops/rowboat-fix/Dockerfile.headless-bookworm}', 'ops/rowboat-fix/Dockerfile.headless}'),
  ("R17 the default tag suffix is dropped",    "release-gate.sh", 'export TAG_SUFFIX=${TAG_SUFFIX--bookworm}', 'export TAG_SUFFIX=${TAG_SUFFIX-}'),
- ("R18 the gate tests another tree",          "release-gate.sh", '"$FULL_GATE" "$NAME" "$WT" "$LOG"', '"$FULL_GATE" "$NAME" "$REPO" "$LOG"'),
  ("R19 the identity check looks at another tag", "release-gate.sh", 'REV=$(image_revision "$TAG" 2>&1)', 'REV=$(image_revision "${TAG}x" 2>&1)'),
 ]
+# 0. The baseline: the controls must PASS on the unmodified scripts, and there must be a plausible number of them. Without this, a
+#    broken harness (every run failing, or no control running) would let every mutant count as "caught".
+MIN_CONTROLS = 90
+b = subprocess.run(["bash", os.path.join(HERE, "test-release-gate.sh")], capture_output=True, text=True, timeout=600)
+m = re.search(r"RESULT: (\d+) passed, (\d+) failed", b.stdout)
+if b.returncode != 0 or not m or int(m.group(2)) != 0 or int(m.group(1)) < MIN_CONTROLS:
+    print(f"BASELINE FAILED: the controls do not pass on the unmodified scripts (exit {b.returncode}, {m.group(0) if m else 'no RESULT line'}, need at least {MIN_CONTROLS} passing)")
+    print("\n".join(l for l in b.stdout.splitlines() if l.startswith("FAIL ")))
+    sys.exit(2)
+print(f"baseline: {m.group(1)} controls pass on the unmodified scripts")
 caught = survived = bad = 0
 for ent in M:
     mid, rel, old, new = ent[:4]
@@ -72,10 +84,12 @@ for ent in M:
             print(f"BAD PATTERN  {mid}: {s.count(old)} match(es) of the pattern in {rel}, expected {want}"); bad += 1; continue
         open(p, "w").write(s.replace(old, new))
         r = subprocess.run(["bash", os.path.join(dst, "test-release-gate.sh")], capture_output=True, text=True, timeout=600)
-        if r.returncode != 0:
+        first = next((l for l in r.stdout.splitlines() if l.startswith("FAIL ")), "")
+        if r.returncode != 0 and first:
             caught += 1
-            first = next((l for l in r.stdout.splitlines() if l.startswith("FAIL ")), "")
             print(f"caught    {mid}   <- {first[6:90]}")
+        elif r.returncode != 0:
+            survived += 1; print(f"BROKEN    {mid}: the controls failed without a failing control (the harness itself broke): not a catch")
         else:
             survived += 1; print(f"SURVIVED  {mid}")
     finally:
