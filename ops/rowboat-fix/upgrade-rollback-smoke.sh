@@ -1,36 +1,42 @@
 #!/usr/bin/env bash
 # Upgrade and rollback over ONE persistent volume, with real images (2026-12-10).
-#   usage: upgrade-rollback-smoke.sh [--port N] <old-image> <new-image>
+#   usage: upgrade-rollback-smoke.sh [--port N] [--allow-same] <old-image> <new-image>
 #
 # Three runs on one disposable volume holding synthetic state, each under the production runtime profile of rc-smoke.sh
 # (UID 10001, 2 CPUs, 3 GiB, all capabilities dropped, no-new-privileges, --network none, the Compose health profile):
 #   1. OLD   the release in production writes and reads its state;
 #   2. NEW   the candidate starts on that same volume (the upgrade): healthy, the server key (the auth identity) and the
 #            configuration are unchanged, a mirror it did not touch is byte-identical, every note is still readable through the
-#            authenticated RPC, it adds its own note, and it stops cleanly;
+#            authenticated RPC (the harness writes a further note into the work directory with `docker exec`, and the check is that the
+#            server LISTS it: the server's own write path is not exercised), and it stops cleanly;
 #   3. OLD   the previous release starts on the volume the candidate has used (the rollback): the same checks, and it reads
 #            what the candidate wrote.
 # It proves that neither direction needs a migration, a repair or a deletion for the state a server holds when no mailbox is
 # connected. It does NOT exercise a mailbox: the Outlook state formats and the rollback matrix are the job of the
-# reliability scenarios (D). Offline, synthetic, throwaway: every object it creates is named rowboatfix-ur-* and labelled
-# rowboatfix=1; only those are removed.
+# reliability scenarios (D). It refuses to compare an image with itself (that proves nothing about versions) unless --allow-same is
+# given, which exists only to test the script's own mechanics. Offline, synthetic, throwaway: every object it creates is named
+# rowboatfix-ur-* and labelled rowboatfix=1; only those are removed.
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 unset RC_HEALTH_INTERVAL RC_HEALTH_TIMEOUT RC_HEALTH_RETRIES RC_HEALTH_START_PERIOD RC_DEFAULT_PORT
 # shellcheck source=smoke-lib.sh
 . "$HERE/smoke-lib.sh"
 
-PORT=$RC_DEFAULT_PORT; OLD=""; NEW=""
+PORT=$RC_DEFAULT_PORT; OLD=""; NEW=""; ALLOW_SAME=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --port) PORT=${2:?--port needs a number}; shift 2 ;;
+    --allow-same) ALLOW_SAME=1; shift ;;
     -*)     echo "unknown option: $1" >&2; exit 2 ;;
     *)      if [ -z "$OLD" ]; then OLD=$1; elif [ -z "$NEW" ]; then NEW=$1; else echo "too many arguments" >&2; exit 2; fi; shift ;;
   esac
 done
-[ -n "$OLD" ] && [ -n "$NEW" ] || { echo "usage: upgrade-rollback-smoke.sh [--port N] <old-image> <new-image>" >&2; exit 2; }
+[ -n "$OLD" ] && [ -n "$NEW" ] || { echo "usage: upgrade-rollback-smoke.sh [--port N] [--allow-same] <old-image> <new-image>" >&2; exit 2; }
 [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$PORT" -le 65535 ] || { echo "--port must be a TCP port" >&2; exit 2; }
 for img in "$OLD" "$NEW"; do docker image inspect "$img" >/dev/null 2>&1 || { echo "no such image: $img" >&2; exit 2; }; done
+if [ "$(docker image inspect -f '{{.Id}}' "$OLD")" = "$(docker image inspect -f '{{.Id}}' "$NEW")" ] && [ "$ALLOW_SAME" != 1 ]; then
+  echo "the old and the new image are the same image: an upgrade of an image to itself proves nothing (--allow-same tests the script's own mechanics)" >&2; exit 2
+fi
 
 RUN_FLAGS=(--network none --user 10001:10001 --cpus 2 --memory 3g --cap-drop ALL --security-opt no-new-privileges
            -e ROWBOAT_TELEMETRY_DISABLED=1 -e DO_NOT_TRACK=1 --label rowboatfix=1)
@@ -94,10 +100,10 @@ phase() { # phase <title> <image> <note it must find> <note it writes, or ''>
   check "$1: the server key and every untouched file are byte-identical to the first manifest" test "$(manifest)" = "$MANIFEST"
   check "$1: an unauthenticated RPC is still refused (401) and the existing key still works" auth_unchanged
   check "$1: reads the synthetic note" note_listed Synthetic.md
-  [ -z "$3" ] || check "$1: reads the note the previous version wrote ($3)" note_listed "$3"
+  [ -z "$3" ] || check "$1: lists the note the previous version's run left ($3)" note_listed "$3"
   if [ -n "$4" ]; then
     docker exec "$NAME" sh -c "printf '# marker\n\nwritten during this run\n' > \"\$ROWBOAT_WORKDIR/knowledge/People/$4\""
-    check "$1: reads back the note it just wrote ($4)" note_listed "$4"
+    check "$1: the server lists the note the harness wrote into the work directory ($4)" note_listed "$4"
   fi
   check "$1: no crash or missing-module line in the log" no_crash_in_log
   check "$1: stops cleanly (exit 0 on SIGTERM)" stop_clean
