@@ -12,9 +12,11 @@ synthetic data. Nothing was run against a production system, nothing is deployed
 nothing here authorizes a deployment.
 
 ## 1. The base
-Upstream `main` was fetched immediately before the branch was cut and again at the end; both
+Upstream `main` was fetched immediately before the branch was cut and again before the final gate; both
 times it was `b7eaaa07df88bca7d7fac06de309ad29c0eda2ad` (2026-12-11 09:42 UTC, merge of
-#1630), with no commit beyond it. **Core and Harbor are both built from that one commit.**
+#1630), with no commit beyond it. **Core and Harbor are both built from that one commit**, which is frozen for this
+release. A fetch after the gate (15:18 UTC) showed three newer upstream commits (merge of #1631, the composer's image tiles): three renderer files
+under `components/spaces/`, nothing in Harbor, Core, shared or any migration. They are not included; take them in the next synchronization.
 Since the previous candidate's base (`893c923b`, [K](K-upstream-synchronization-and-harbor-upgrade.md) §1) it adds 27 commits and changes 192 files: 172 in the
 renderer, 7 in Harbor's server, 2 in Harbor's protocol, 4 in the mobile app, 3 in `shared`,
 1 in the desktop main process, and documents. **No manifest, lockfile or Dockerfile
