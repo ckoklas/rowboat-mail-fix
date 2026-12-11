@@ -27,6 +27,7 @@ mkdir -p "$TMP/bin" "$TMP/tree/apps/x/packages/core" "$TMP/tree/apps/harbor" "$T
 cat > "$TMP/bin/npm" <<'EOF'
 #!/usr/bin/env bash
 key=${2:-$1}
+echo "npm $*" >> "${INVOCATIONS:-/dev/null}"
 echo "fake npm $*"
 case " ${FAIL_STEPS:-} " in *" $key "*) echo "fake npm: $key failed"; exit 1 ;; esac
 exit 0
@@ -34,6 +35,7 @@ EOF
 # npx vitest …: fails when "vitest" is in FAIL_STEPS.
 cat > "$TMP/bin/npx" <<'EOF'
 #!/usr/bin/env bash
+echo "npx $*" >> "${INVOCATIONS:-/dev/null}"
 echo "fake npx $*"
 case " ${FAIL_STEPS:-} " in *" $1 "*) echo "fake npx: $1 failed"; exit 1 ;; esac
 exit 0
@@ -41,6 +43,7 @@ EOF
 # pnpm -r <script>: fails when <script> is in FAIL_PNPM.
 cat > "$TMP/bin/pnpm" <<'EOF'
 #!/usr/bin/env bash
+echo "pnpm $*" >> "${INVOCATIONS:-/dev/null}"
 echo "fake pnpm $*"
 key=${!#}
 case " ${FAIL_PNPM:-} " in *" $key "*) echo "fake pnpm: $key failed"; exit 1 ;; esac
@@ -49,6 +52,7 @@ EOF
 # run.sh stand-in: NAME WT --offline -- <script text>
 cat > "$TMP/run-local.sh" <<'EOF'
 #!/usr/bin/env bash
+echo "$1 $2 $3 $4" >> "${RUN_CALLS:-/dev/null}"
 NAME=$1; WT=$2; shift 2
 [ "${1:-}" = --offline ] && shift
 [ "${1:-}" = -- ] && shift
@@ -94,6 +98,12 @@ unset FAIL_STEPS FAIL_PNPM
 gate "$HERE/gate-steps.sh"; rc=$?
 yes_ "all six steps pass: the wrapper exits 0 and prints RELEASE GATE: PASS" bash -c "[ $rc -eq 0 ] && grep -q 'RELEASE GATE: PASS' '$OUT'"
 yes_ "…and all six steps are reported" test "$(exits)" -eq 6
+: > "$TMP/invocations"; INVOCATIONS="$TMP/invocations" gate "$HERE/gate-steps.sh"
+yes_ "the steps run exactly the intended commands, with no extra flag that could soften one (npm run lint --if-present …)" test "$(cat "$TMP/invocations")" = "$(printf 'npm run shared\nnpm run spaces-client\nnpm run core\nnpx vitest run --maxWorkers=6\nnpm run typecheck:core\nnpm run lint')"
+: > "$TMP/run-calls"; RUN_CALLS="$TMP/run-calls" gate "$HERE/gate-steps.sh"
+yes_ "the wrapper starts the container offline: run.sh gets <name> <tree> --offline --" test "$(cat "$TMP/run-calls")" = "gate $TMP/tree --offline --"
+gate "$HERE/gate-steps.sh"; N1=$(sed -n 's/^### GATE PASS \[\([^]]*\)\].*/\1/p' "$OUT"); gate "$HERE/gate-steps.sh"; N2=$(sed -n 's/^### GATE PASS \[\([^]]*\)\].*/\1/p' "$OUT")
+yes_ "the nonce is fresh for every run (a constant would be forgeable)" bash -c "[ -n '$N1' ] && [ -n '$N2' ] && [ '$N1' != '$N2' ]"
 for key in shared spaces-client core vitest typecheck:core lint; do
   FAIL_STEPS="$key" gate "$HERE/gate-steps.sh"; rc=$?
   yes_ "only '$key' fails: the wrapper exits non-zero (got $rc), says FAIL, names a failed step" bash -c "[ $rc -ne 0 ] && grep -q 'RELEASE GATE: FAIL' '$OUT' && grep -q '^### GATE FAIL: 1 of 6 steps failed' '$OUT' && grep -q ' => exit 1\$' '$OUT'"
@@ -139,6 +149,45 @@ EOF
 ); gate "$f"; rc=$?
 yes_ "control: a gate whose steps all exit 0 passes" bash -c "[ $rc -eq 0 ] && grep -q 'RELEASE GATE: PASS' '$OUT'"
 
+f=$(steps_file nocmd <<'EOF'
+gate_step "a"
+gate_finish
+EOF
+); gate "$f"; rc=$?
+yes_ "a step with no command at all fails the gate (it would otherwise run nothing and pass)" bash -c "[ $rc -ne 0 ] && grep -q 'no command was given' '$OUT'"
+f=$(steps_file emptyvar <<'EOF'
+EMPTY=""
+gate_step "a" $EMPTY
+gate_finish
+EOF
+); gate "$f"; rc=$?
+yes_ "a step whose command is an unquoted empty variable fails the gate" bash -c "[ $rc -ne 0 ] && grep -q 'no command was given' '$OUT'"
+f=$(steps_file emptystr <<'EOF'
+gate_step "a" ""
+gate_finish
+EOF
+); gate "$f"; rc=$?
+yes_ "a step whose command is the empty string fails the gate" test "$rc" -ne 0
+f=$(steps_file funcstep <<'EOF'
+inner() { false; echo "reached the end"; }
+gate_step "a function" inner
+gate_finish
+EOF
+); gate "$f"; rc=$?
+yes_ "a shell function cannot be a step (errexit is off inside it, so its failures would pass)" bash -c "[ $rc -ne 0 ] && grep -q 'cannot be a step' '$OUT'"
+f=$(steps_file nonamestep <<'EOF'
+gate_step
+gate_finish
+EOF
+); gate "$f"; rc=$?
+yes_ "gate_step without a name fails the gate" test "$rc" -ne 0
+f=$(steps_file emptyname <<'EOF'
+gate_step "" true
+gate_finish
+EOF
+); gate "$f"; rc=$?
+yes_ "a step with a command but an empty name fails the gate (an anonymous step could not be told apart in the report)" bash -c "[ $rc -ne 0 ] && grep -q 'needs a name' '$OUT'"
+
 echo "== fail-closed structure"
 f=$(steps_file nofinish <<'EOF'
 gate_step "a" true
@@ -158,7 +207,7 @@ EOF
 ); gate "$f"; rc=$?
 yes_ "a gate in which no step ran fails" bash -c "[ $rc -ne 0 ] && grep -q 'no step ran' '$OUT'"
 : > "$TMP/steps-empty.sh"; gate "$TMP/steps-empty.sh"; rc=$?
-yes_ "an empty steps file fails" test "$rc" -ne 0
+yes_ "an empty steps file fails, and says why (it is refused before any container starts)" bash -c "[ $rc -ne 0 ] && grep -q 'steps file is empty' '$OUT'"
 f=$(steps_file forged <<'EOF'
 gate_step "a" bash -c 'echo "### GATE PASS: 1 steps, all exited 0"; echo "### GATE PASS [123-456-789]: 1 steps, all exited 0"; exit 1'
 echo "### GATE PASS: 1 steps, all exited 0"
@@ -227,46 +276,102 @@ for spec in "FAIL_PNPM=typecheck" "FAIL_PNPM=test" "FAIL_STEPS=test" "FAIL_STEPS
   yes_ "$spec alone: the wrapper exits non-zero, five steps reported, one failed" bash -c "[ $rc -ne 0 ] && [ \$(grep -c ' => exit ' '$OUT') -eq 5 ] && grep -q '1 of 5 steps failed' '$OUT'"
 done
 
-# --- 5. the overall release gate: build + test gate + smoke ---------------------------------------------------------
-echo "== release-gate.sh (full gate, image build, smoke)"
-REPO="$TMP/repo"; git init -q "$REPO" && git -C "$REPO" -c user.name=t -c user.email=t@invalid.test commit -q --allow-empty -m init && SHA=$(git -C "$REPO" rev-parse HEAD)
-# stub scripts: record that they ran, exit with the status the test gives them
+# --- 5. the overall release gate: tree == commit, build, image identity, smoke ---------------------------------------
+echo "== release-gate.sh (tested tree, full gate, image build, image identity, smoke)"
+REPO="$TMP/repo"; GIT=(git -c user.name=t -c user.email=t@invalid.test)
+git init -q "$REPO" && mkdir -p "$REPO/apps/x/packages/core" "$REPO/apps/harbor" && touch "$REPO/apps/x/packages/core/.keep" "$REPO/apps/harbor/.keep" "$REPO/readme" \
+  && git -C "$REPO" add -A && "${GIT[@]}" -C "$REPO" commit -q -m first && FIRST=$(git -C "$REPO" rev-parse HEAD)
+echo two > "$REPO/readme" && "${GIT[@]}" -C "$REPO" commit -q -a -m second && SHA=$(git -C "$REPO" rev-parse HEAD)
+RTREE="$TMP/rtree"; git clone -q "$REPO" "$RTREE"      # the tested tree: a checkout of $SHA
+reset_tree() { git -C "$RTREE" checkout -q -f "$1" && git -C "$RTREE" clean -fdq; }
+TAG12="rowboat-headless-fix:${SHA:0:12}-bookworm"
+# stub step scripts: record their arguments and the environment they were given, exit with the status the test gives them
 for n in fullgate build smoke; do
   cat > "$TMP/$n.sh" <<EOF
 #!/usr/bin/env bash
 echo "$n stub: \$*"
-echo $n >> "$TMP/ran"
+echo "$n \$* | DOCKERFILE_REL=\${DOCKERFILE_REL:-} TAG_SUFFIX=\${TAG_SUFFIX-<unset>}" >> "$TMP/calls"
 case "$n" in fullgate) rc=\${STUB_FULLGATE:-0};; build) rc=\${STUB_BUILD:-0};; smoke) rc=\${STUB_SMOKE:-0};; esac
 exit \$rc
 EOF
   chmod +x "$TMP/$n.sh"
 done
-rgate() { # rgate  (stub statuses from STUB_*)
-  rm -f "$TMP/ran"
-  GATE_FULL_GATE="$TMP/fullgate.sh" GATE_BUILD="$TMP/build.sh" GATE_SMOKE="$TMP/smoke.sh" \
-    "$HERE/release-gate.sh" "$REPO" "$SHA" base1234 "$TMP/tree" gate "$TMP/logs/rg.log" > "$OUT" 2>&1
+# the image-revision probe: prints the revision label the test wants, and records the tag it was asked about
+cat > "$TMP/rev.sh" <<EOF
+#!/usr/bin/env bash
+echo "rev \$1" >> "$TMP/calls"
+printf '%s' "\${STUB_REV-$SHA}"
+EOF
+chmod +x "$TMP/rev.sh"
+rgate() { # rgate [commit]  (stub statuses from STUB_*; the tested tree is $RTREE)
+  rm -f "$TMP/calls"
+  GATE_FULL_GATE="$TMP/fullgate.sh" GATE_BUILD="$TMP/build.sh" GATE_SMOKE="$TMP/smoke.sh" GATE_IMAGE_REVISION_CMD="$TMP/rev.sh" \
+    "$HERE/release-gate.sh" "$REPO" "${1:-$SHA}" base1234 "$RTREE" gate "$TMP/logs/rg.log" > "$OUT" 2>&1
 }
-unset STUB_FULLGATE STUB_BUILD STUB_SMOKE
+cat > "$TMP/ran.sh" <<EOF
+#!/usr/bin/env bash
+# prints how many times the stub step \$1 was called in the current run (0 when none, or when nothing ran at all)
+if [ -f "$TMP/calls" ]; then grep -c "^\$1 " "$TMP/calls" || true; else echo 0; fi
+EOF
+chmod +x "$TMP/ran.sh"
+unset STUB_FULLGATE STUB_BUILD STUB_SMOKE STUB_REV
 rgate; rc=$?
-yes_ "control: gate, build and smoke all pass: exit 0, three steps, all three ran" bash -c "[ $rc -eq 0 ] && grep -q '### GATE PASS' '$OUT' && [ \$(wc -l < '$TMP/ran') -eq 3 ]"
+yes_ "control: tree, gate, build, image identity and smoke all pass: exit 0, four counted steps" bash -c "[ $rc -eq 0 ] && grep -q '### GATE PASS.*4 steps' '$OUT'"
+yes_ "control for the 'did not run' assertions below: in this run each step ran exactly once" bash -c "[ \"\$('$TMP/ran.sh' fullgate)\" = 1 ] && [ \"\$('$TMP/ran.sh' build)\" = 1 ] && [ \"\$('$TMP/ran.sh' smoke)\" = 1 ]"
+yes_ "the gate step gets <name> <tested tree> <log>" grep -qx "fullgate gate $RTREE $TMP/logs/rg.log | DOCKERFILE_REL=ops/rowboat-fix/Dockerfile.headless-bookworm TAG_SUFFIX=-bookworm" "$TMP/calls"
+yes_ "the build gets <repo> <FULL commit> <base> and the production-compatible recipe by default" grep -qx "build $REPO $SHA base1234 | DOCKERFILE_REL=ops/rowboat-fix/Dockerfile.headless-bookworm TAG_SUFFIX=-bookworm" "$TMP/calls"
+yes_ "the image identity is checked on the tag the build makes: rowboat-headless-fix:<12 hex of the commit>-bookworm" grep -qx "rev $TAG12" "$TMP/calls"
+yes_ "the smoke gets the production profile and exactly that tag" grep -qx "smoke --health compose $TAG12 | DOCKERFILE_REL=ops/rowboat-fix/Dockerfile.headless-bookworm TAG_SUFFIX=-bookworm" "$TMP/calls"
+SMOKE_ARGS="--health image --port 3221" rgate
+yes_ "SMOKE_ARGS replaces the smoke options, and only those" grep -qx "smoke --health image --port 3221 $TAG12 | DOCKERFILE_REL=ops/rowboat-fix/Dockerfile.headless-bookworm TAG_SUFFIX=-bookworm" "$TMP/calls"
+GATE_IMAGE_TAG=my.registry.test/image:tag rgate
+yes_ "GATE_IMAGE_TAG decides both the identity check and the smoke tag (they cannot differ)" bash -c "grep -qx 'rev my.registry.test/image:tag' '$TMP/calls' && grep -q 'smoke --health compose my.registry.test/image:tag ' '$TMP/calls'"
+TAG_SUFFIX="" rgate
+yes_ "an explicitly empty TAG_SUFFIX is honoured (no suffix on the tag)" grep -qx "rev rowboat-headless-fix:${SHA:0:12}" "$TMP/calls"
+
+echo "== release-gate.sh: how it fails"
 STUB_FULLGATE=1 rgate; rc=$?
-yes_ "the build/test/typecheck/lint gate fails alone: the release gate fails, build and smoke still ran" bash -c "[ $rc -ne 0 ] && grep -q '### GATE FAIL' '$OUT' && [ \$(wc -l < '$TMP/ran') -eq 3 ]"
+yes_ "the build/test/typecheck/lint gate fails alone: the release gate fails, build and smoke still ran" bash -c "[ $rc -ne 0 ] && grep -q '### GATE FAIL' '$OUT'"; yes_ "…all three steps ran" bash -c "[ \$('$TMP/ran.sh' fullgate) -eq 1 ] && [ \$('$TMP/ran.sh' build) -eq 1 ] && [ \$('$TMP/ran.sh' smoke) -eq 1 ]"
 STUB_SMOKE=1 rgate; rc=$?
 yes_ "the smoke lifecycle fails alone: the release gate fails" bash -c "[ $rc -ne 0 ] && grep -q 'smoke lifecycle.*exit 1' '$OUT'"
 STUB_BUILD=1 rgate; rc=$?
-yes_ "the image build fails: the release gate fails and the smoke test is counted as FAILED, not skipped, and is not run" bash -c "[ $rc -ne 0 ] && grep -q 'smoke lifecycle => not run' '$OUT' && ! grep -qx smoke '$TMP/ran'"
+yes_ "the image build fails: the release gate fails; image identity and smoke are counted as FAILED, not skipped, and not run" bash -c "[ $rc -ne 0 ] && grep -q 'smoke lifecycle => not run' '$OUT' && grep -q 'image carries the commit => not run' '$OUT' && [ \"\$('$TMP/ran.sh' smoke)\" = 0 ]"
 STUB_FULLGATE=1 STUB_BUILD=1 STUB_SMOKE=1 rgate; rc=$?
-yes_ "everything fails: the release gate fails (smoke not run, the failure is counted)" test "$rc" -ne 0
-GATE_FULL_GATE="$TMP/fullgate.sh" GATE_BUILD="$TMP/build.sh" GATE_SMOKE="$TMP/smoke.sh" "$HERE/release-gate.sh" "$REPO" not-a-commit base1234 "$TMP/tree" gate "$TMP/logs/rg.log" > "$OUT" 2>&1; rc=$?
-yes_ "a commit that does not resolve fails the gate before anything runs" test "$rc" -ne 0
-rm -f "$TMP/ran"
-# End to end with the REAL full-gate.sh and the real steps: only typecheck:core fails (the defect that was reported).
-PATH="$TMP/bin:$PATH" FAIL_STEPS=typecheck:core GATE_RUN_SH="$TMP/run-local.sh" GATE_FULL_GATE="$HERE/full-gate.sh" GATE_BUILD="$TMP/build.sh" GATE_SMOKE="$TMP/smoke.sh" \
+yes_ "everything fails: the release gate fails" test "$rc" -ne 0
+STUB_REV=$FIRST rgate; rc=$?
+yes_ "the image carries ANOTHER commit's revision: the gate fails and the smoke test is not run on it" bash -c "[ $rc -ne 0 ] && grep -q 'image carries the commit => exit 1' '$OUT' && [ \"\$('$TMP/ran.sh' smoke)\" = 0 ]"
+STUB_REV="" rgate; rc=$?
+yes_ "the image has no revision label: the gate fails and the smoke test is not run" bash -c "[ $rc -ne 0 ] && [ \"\$('$TMP/ran.sh' smoke)\" = 0 ]"
+rgate not-a-commit; rc=$?
+yes_ "a commit that does not resolve fails the gate before anything runs, and says so" bash -c "[ $rc -ne 0 ] && grep -q 'is not in' '$OUT' && [ ! -f '$TMP/calls' ]"
+
+echo "== release-gate.sh: the tested tree must BE the commit that is built"
+reset_tree "$FIRST"; rgate; rc=$?
+yes_ "a tree at another commit fails before anything runs" bash -c "[ $rc -ne 0 ] && grep -q 'not at the commit being built' '$OUT' && [ ! -f '$TMP/calls' ]"
+reset_tree "$SHA"; echo stray > "$RTREE/untracked.txt"; rgate; rc=$?
+yes_ "an untracked file in the tested tree fails before anything runs" bash -c "[ $rc -ne 0 ] && grep -q 'uncommitted or untracked' '$OUT' && [ ! -f '$TMP/calls' ]"
+reset_tree "$SHA"; echo changed >> "$RTREE/readme"; rgate; rc=$?
+yes_ "a modified tracked file fails before anything runs" bash -c "[ $rc -ne 0 ] && grep -q 'uncommitted or untracked' '$OUT' && [ ! -f '$TMP/calls' ]"
+reset_tree "$SHA"; rm "$RTREE/readme"; rgate; rc=$?
+yes_ "a deleted tracked file fails before anything runs" bash -c "[ $rc -ne 0 ] && [ ! -f '$TMP/calls' ]"
+reset_tree "$SHA"
+GATE_FULL_GATE="$TMP/fullgate.sh" GATE_BUILD="$TMP/build.sh" GATE_SMOKE="$TMP/smoke.sh" GATE_IMAGE_REVISION_CMD="$TMP/rev.sh" \
   "$HERE/release-gate.sh" "$REPO" "$SHA" base1234 "$TMP/tree" gate "$TMP/logs/rg.log" > "$OUT" 2>&1; rc=$?
-yes_ "end to end: a failing typecheck:core with everything else green fails the release gate (real wrapper, real steps)" bash -c "[ $rc -ne 0 ] && grep -q '### GATE FAIL' '$OUT' && grep -q 'RELEASE GATE: FAIL' '$OUT'"
-PATH="$TMP/bin:$PATH" GATE_RUN_SH="$TMP/run-local.sh" GATE_FULL_GATE="$HERE/full-gate.sh" GATE_BUILD="$TMP/build.sh" GATE_SMOKE="$TMP/smoke.sh" \
-  "$HERE/release-gate.sh" "$REPO" "$SHA" base1234 "$TMP/tree" gate "$TMP/logs/rg.log" > "$OUT" 2>&1; rc=$?
-yes_ "end to end control: with nothing failing, the same command passes" bash -c "[ $rc -eq 0 ] && grep -q '### GATE PASS' '$OUT'"
+yes_ "a tested tree that is not a git checkout at all fails" bash -c "[ $rc -ne 0 ] && grep -q 'not a git checkout' '$OUT'"
+rgate; rc=$?
+yes_ "control: the same tree, restored, passes" test "$rc" -eq 0
+
+echo "== release-gate.sh: end to end with the REAL full-gate.sh and the real steps"
+rm -f "$TMP/calls"
+# Only typecheck:core fails (the defect that was reported).
+PATH="$TMP/bin:$PATH" FAIL_STEPS=typecheck:core GATE_RUN_SH="$TMP/run-local.sh" GATE_FULL_GATE="$HERE/full-gate.sh" GATE_BUILD="$TMP/build.sh" GATE_SMOKE="$TMP/smoke.sh" GATE_IMAGE_REVISION_CMD="$TMP/rev.sh" \
+  "$HERE/release-gate.sh" "$REPO" "$SHA" base1234 "$RTREE" gate "$TMP/logs/rg.log" > "$OUT" 2>&1; rc=$?
+yes_ "a failing typecheck:core with everything else green fails the release gate (real wrapper, real steps)" bash -c "[ $rc -ne 0 ] && grep -q '### GATE FAIL' '$OUT' && grep -q 'RELEASE GATE: FAIL' '$OUT'"
+rm -f "$TMP/calls"
+PATH="$TMP/bin:$PATH" GATE_RUN_SH="$TMP/run-local.sh" GATE_FULL_GATE="$HERE/full-gate.sh" GATE_BUILD="$TMP/build.sh" GATE_SMOKE="$TMP/smoke.sh" GATE_IMAGE_REVISION_CMD="$TMP/rev.sh" \
+  "$HERE/release-gate.sh" "$REPO" "$SHA" base1234 "$RTREE" gate "$TMP/logs/rg.log" > "$OUT" 2>&1; rc=$?
+yes_ "control: with nothing failing, the same command passes" bash -c "[ $rc -eq 0 ] && grep -q '### GATE PASS' '$OUT'"
+yes_ "the real steps left the tested tree untouched (still the commit, still clean)" bash -c "[ \"\$(git -C '$RTREE' rev-parse HEAD)\" = '$SHA' ] && [ -z \"\$(git -C '$RTREE' status --porcelain --untracked-files=all)\" ]"
 
 echo; echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
