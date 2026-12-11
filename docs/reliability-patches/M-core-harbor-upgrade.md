@@ -51,6 +51,10 @@ checks that the exported Dockerfile is byte-identical to the committed one, and 
 `apps/harbor` with **upstream's Dockerfile unmodified** (linux/amd64), adding only labels
 (`org.opencontainers.image.revision` = the commit, the base image digest). The Dockerfile's base is
 the moving tag `node:22-slim`; the digest actually used is recorded in the build log and the label.
+**Image labels** (both images): `org.opencontainers.image.revision` is the commit the image was built from, `org.opencontainers.image.source` the
+public repository URL, `io.rowboat-fix.upstream-base` the upstream commit, and the base image digest is recorded. **No label names a release, a tag or a
+version that does not exist**: an earlier Core candidate carried a label naming a release reference that had never been created; it was removed, and
+nothing marks either image as released. Both images are built from the same final commit, so the two revision labels are identical.
 Every runtime fact the Dockerfile does not pin (environment, ports, networks, proxy, PostgreSQL and the
 identity provider) belongs to the deployment and is deliberately not baked in.
 
@@ -153,8 +157,8 @@ database size, live Slack, and any provider.
 The deployment starts Harbor through a startup entrypoint that is private: it is not in this repository, not in any image and not in
 any release asset, and what it does is deliberately not described here. It was run against this exact Harbor image by a private
 harness kept outside every repository (the file verified by SHA-256 before each run and mounted read-only), on synthetic data only, in
-containers under the owner's stated non-root hardening profile with a `/healthz` container health check (the deployment's own
-health-check timing was not available; a 30 s interval was used for the main run). **104 checks passed, 0 failed.** What the run shows
+containers under the owner's stated non-root hardening profile with the owner's own container health check (its exact command and timing,
+as supplied; not reproduced here, and verified in the container's configuration). **128 checks passed, 0 failed.** What the run shows
 that concerns Harbor and this image, and not the entrypoint's own logic:
 - *Compatibility.* The image starts and becomes healthy under that profile; the existing organization's data is unchanged (a row digest
   of every baseline table); exactly the nine migrations apply; the schema afterwards is **identical** to the one the plain `migrate()`
@@ -170,6 +174,12 @@ that concerns Harbor and this image, and not the entrypoint's own logic:
   organization takes the host first and a bootstrap that provisions its own organization for it cannot (reproduced with and without
   `AUTH_ISSUER`). No code change is needed: do not set those variables to the organization's host on the first boot of an empty database. An
   existing or restored database never runs 067 again.
+- *Fresh install and disaster-recovery environment.* Requirement: **on the first boot of an EMPTY database do not set `APEX_DOMAIN` or `HARBOR_ADDRESS` to the
+  host that a bootstrap will claim** (leave them unset, or set them to a different name; `AUTH_ISSUER` and `HARBOR_NAME` are harmless). Tested: unset, and a
+  different name, bootstrap normally; equal to the host fails (reproduced with and without `AUTH_ISSUER`). Recovering from a `pg_dump` is **unaffected** whatever those
+  variables hold, because the migration is already recorded as applied and never reruns (tested with all three set to the organization's values); an existing
+  production database is likewise unaffected. Blobs are separate from the database and must be restored from a backup taken at the same time. The owner-held procedure
+  is private.
 - *Two `migrate()` calls* (a caller's own, then Harbor's start-up one): the second leaves the ledger byte-identical and issues no write
   except the idempotent `create table if not exists schema_migrations`; Harbor's own start-up call after it changes nothing. A caller that
   reads the organization directory before Harbor's start-up migration needs its own call on an empty database (the lookup fails without
@@ -181,16 +191,19 @@ that concerns Harbor and this image, and not the entrypoint's own logic:
   left no open transaction, and the ledger was still 86 rows after the lock was released (the migration in flight did not commit); the next
   start completed to the reference schema. A migration made to fail stopped the start with a non-zero exit, and after the cause was removed
   the next start completed to the reference schema.
-- *Signals.* A SIGTERM sent 0.3 s after start was still ignored after 20 s: Node running as the container's first process ignores the
-  signal until the entrypoint has installed its handler, which happens after the migrations. A `docker stop` during a migration therefore
-  waits for its timeout and then kills; the interrupted-migration result above is why that is safe for the data.
+- *Stopping during start-up.* An entrypoint that installs its signal handler only after start-up has finished ignores SIGTERM until then (Node as the
+  container's first process has no default signal action), so a stop in that window ends in SIGKILL after the grace period (Compose's default is 10 s;
+  the window was 0.7 s on a migrated database). Every interruption tested is **transaction-safe and recoverable**: a stop while a migration was blocked left the
+  ledger exactly as far as the last committed migration, no open transaction, and the next start completed to the reference schema; a stop during the
+  one-transaction bootstrap of an organization left nothing of it behind (no organization, domain, member, identity or space) and the next start created it
+  correctly. A longer `stop_grace_period` would not help (the signal is ignored regardless) and none is needed; an init process (`init: true`) makes the early stop
+  immediate (exit 143) without changing any of this and a stop after start-up stays a clean exit 0. The limitation is documented, not redesigned.
 - *No secret in logs:* neither the synthetic sealing key nor the database password appears in the log of the main run, the fresh,
   concurrent, interrupted or failing boots.
 - *Negative controls* of the harness: a stub that exits immediately and a stub that only answers `/healthz` each make it fail (18 and 11
   failing checks, exit 1). They cover the main scenario only; some later legs have their own controls, others do not.
-**Limits.** The health check was this harness's own `node` probe: the image has no `curl`, `wget` or `nc`, so a Compose health check that
-uses one of them would fail on this image whatever Harbor does. `/healthz` answers 200 as soon as the server listens, so health proves
-"listening", not "serving every org". The path and command the deployment uses were taken from the owner's description, not observed.
+**Limits.** The image has no `curl`, `wget` or `nc` (none was added): the owner's health check uses `node`, which it has. `/healthz` answers 200 as soon as the
+server listens, so health proves "listening", not "serving every org". The path and command the deployment uses were taken from the owner's description, not observed.
 
 ## 6. Rollback (three different things)
 Reverting an image does **not** revert the database. Verified on the lifecycle run:
@@ -204,6 +217,8 @@ Reverting an image does **not** revert the database. Verified on the lifecycle r
    lost. Rehearsed: a custom-format dump of the baseline restored into a **fresh PostgreSQL 17.12** reproduced the row counts and
    the ledger (ids and timestamps) exactly; the previous image started on it and passed its check; and the candidate image then
    migrated that restored database again to the same final state (so a retry is possible).
+The previous Harbor image in these legs is a stand-in; the exact production image can be tested the same way, once the owner supplies it privately (the export and
+transfer procedure is owner-operated and private; the harness refuses to run unless the loaded image has exactly the expected ID).
 There is no down-migration and none should be written. The owner-operated backup and restore procedure (what to capture, how to
 verify it, the order of the restore) is private and lives outside this repository; it was rehearsed against synthetic containers
 only. **A Core backup is not a Harbor backup** and the reverse.
@@ -216,12 +231,11 @@ volume, credential or address, and labels what it creates `rowboatfix=1`. The ha
 
 ## 8. Not done, and open prerequisites
 - The private startup entrypoint was run against this image on synthetic data (section 5a), not in the deployment: the real identity
-  provider, reverse proxy, Compose file and health-check command and timing were not exercised; a start-up SIGTERM is ignored until the
-  entrypoint's handler exists.
+  provider, reverse proxy and Compose file were not exercised; the health check was reproduced from the owner's description.
 - The Harbor image build came entirely from the build cache (`apps/harbor` is byte-identical between `b7eaaa07` and `51ccd2be`), so its
   layers are those of the previous build with a new revision label.
-- The images are labelled with the gated commit; the branch tip is a later, documents-only commit.
-- The "release in use" Harbor image in every rollback leg is an upstream-equivalent rebuild, not the production image.
+- The "release in use" Harbor image in every rollback leg is an upstream-equivalent rebuild, not the production image. Testing the exact image awaits the owner's private export
+  (section 6); nothing was transferred or accessed.
 - The identity provider, reverse proxy, wildcard host routing and TLS of the real deployment were not exercised (a generic RFC 8414
   server stood in for the identity provider).
 - Production's actual table sizes, load and concurrent users were not measured.
