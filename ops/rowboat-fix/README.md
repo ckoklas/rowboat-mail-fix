@@ -13,6 +13,7 @@ Generic, portable tooling (no credentials, no production data). See
 | `ab-flake.sh` | alternate full-suite runs on two trees to compare intermittent failures |
 | `Dockerfile.headless`, `Dockerfile.headless-bookworm`, `build-rc.sh`, `rc-smoke.sh` | headless images from `git archive` of one commit (generic Trixie; production-compatible Debian 12, reconstructed from stated parameters), and their lifecycle check under a hardened runtime profile (`--health compose` = a deployment whose Compose service owns the health check, `--health image` = an image with its own) (**not** any deployment's own recipe) |
 | `smoke-lib.sh`, `test-smoke-harness.sh` | the health-check / port / `docker exec` helpers `rc-smoke.sh` uses, and their regression tests (two stub images, wrong configurations as negative controls) |
+| `upgrade-rollback-smoke.sh` | the upgrade and the rollback over ONE persistent volume with real images: the old release, then the candidate on its volume, then the old release again; key, configuration and mirrors byte-identical, notes readable, clean stops; includes a control that a one-byte change is detected |
 | `check-docker-exec-stdin.sh` | flags a `docker exec` that reads stdin (heredoc, `<`, pipe, `python3 -`) without `-i` |
 | `verify-deployed-revision.sh` | read-only: compares a container's image revision label with an expected commit (`/health`'s `serverVersion` is not the build) |
 | `scenarios/scenario-c.*` | real process-kill restart of the built core during delta initialization |
