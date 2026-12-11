@@ -328,7 +328,7 @@ with `git diff` against `893c923b`; "code-only" excludes comment and blank lines
 configuration schema, SQL or migration, or Harbor file is changed; the 36 production and test paths are the only ones the
 corrections touch. The corrections do persist four additive, optional things (a work-directory file, optional fields of
 `outlook_sync/sync_state.json`, an operator marker file and the attachment files and mirror lines): they are disclosed in
-[K](K-upstream-synchronization-and-harbor-upgrade.md) §4, are unchanged from the previous candidate, and are covered by the
-rollback matrix. The footprint outside production: 19 test files
+[K](K-upstream-synchronization-and-harbor-upgrade.md) §4: the first three are unchanged from the previous candidate, the attachment
+files and link lines are new against it, and all are covered by the rollback matrix. The footprint outside production: 19 test files
 (16 new, 3 modified), 37 files of tooling under `ops/rowboat-fix/` and 13 documents under
 `docs/reliability-patches/`; none of them is in the image.

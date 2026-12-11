@@ -80,19 +80,19 @@ open-by-default new connections (#1559).
   or background-AI retry and cooldown (searched 2026-12-10).
 
 ## 4. Database, dependency and persistent-format changes
-**Our corrections' own persisted additions (disclosed; they are not a new exception of this integration).** The
-corrections change no database, schema, dependency, configuration format or manifest. They do persist four additive,
-optional things, all already part of the previous release candidate (so there is nothing new against it) and all covered by
-the rollback matrix (F §10, D):
+**Our corrections' own persisted additions (disclosed).** The corrections change no database, schema, dependency, configuration format
+or manifest. They do persist the following, all additive and optional. The first three are part of the previous release candidate
+(unchanged against it); the attachment files and link lines are **new against it** (written into the existing directory and the
+existing mirror format, so no new format). All are covered by the rollback matrix (F §10, D):
 - a new work-directory file `knowledge_graph_backoff.json` (provider cooldown and per-source backoff; bounded: at most 200
   sources and 20 cooldowns);
-- optional fields in `outlook_sync/sync_state.json`: `delta_init` (resumable initialization checkpoint),
-  `pending_conversations` (the recovery list, at most 200 entries) and `blocked` (an inbox beyond the hard limit); an older
-  build ignores them and carries them along;
+- optional fields in `outlook_sync/sync_state.json`: `delta_init` (the resumable initialization checkpoint; it also holds `blocked`,
+  an inbox beyond the hard limit) and `pending_conversations` (the recovery list, at most 200 entries); an older build ignores
+  them and carries them along;
 - an operator marker file `outlook_sync/requeue_pending`, consumed on the next cycle;
 - the attachment correction writes files under the existing `gmail_sync/attachments/` (a same-named twin's file name carries a
   hash of its attachment id) and link lines in the existing Markdown mirror.
-Against upstream's base these exist; against the previous candidate they are unchanged. **Everything below is upstream's own.**
+**Everything below is upstream's own.**
 
 **The core and everything the core image contains: none from upstream.** No new persisted file, directory
 or configuration key in `apps/x/packages/core` or `apps/x/apps/server` (the link-preview cache
@@ -111,7 +111,7 @@ server bundle has always contained `yauzl`, and the image does (checked in the b
 manifest, and `apps/x/pnpm-lock.yaml` is unchanged between the two bases. No non-test code of the core, the server or the spaces-client
 imports the Harbor *server* package (`@rowboat/harbor`; only the protocol and the agent runtime are linked in).
 - **Migrations** (read from `migrations.ts`; not rehearsed on PostgreSQL this time). Seven
-  entries are new against the previous base; against the deployed `62a5f2cd` there is also 078.
+  entries are new against the previous base; against `62a5f2cd` there is also 078.
   | id | What it does | Touches an existing table? |
   |---|---|---|
   | `067-slack-prepare-org-members` | three `alter table if exists … drop constraint if exists` on Slack-import tables; **inserted in the middle of the list**, not appended | no (no-ops where the tables do not exist) |
@@ -152,8 +152,8 @@ synthetic data (`ops/rowboat-fix/scenarios/`; the classifier's controls are
    (dev mode, in-memory), seeded, and every seedable GET route of the *new* protocol is called
    and its answer validated with the new schema. 60 rows: 56 GET routes and 4 extra checks that need seeded data (search with
    hits, the tool route); 41 rows could be seeded, and of those the answers validated on **both** Harbors number 28 (against
-   `62a5f2cd`) and 29 (against `85940ad8`): the rest are 4 identical refusals (a 403 for the probe's member, a 404 on both),
-   which prove nothing.
+   `62a5f2cd`) and 29 (against `85940ad8`). The other 13 of the 41 (12 against `85940ad8`) are 4 identical refusals (a 403 for the probe's member, a 404
+   on both), which prove nothing, 6 entries for routes the older Harbor lacks (5 against `85940ad8`) and the 3 breaking entries.
 2. **Static contract diff** (`protocol-contract-diff.mjs`): old versus new schema of every
    route (any method; request, response, parameters, query) and of the live event frames,
    classified by direction. 160 routes are in both protocols (161 against the previous base).

@@ -4,7 +4,7 @@
 #
 # Three runs on one disposable volume holding synthetic state, each under the production runtime profile of rc-smoke.sh
 # (UID 10001, 2 CPUs, 3 GiB, all capabilities dropped, no-new-privileges, --network none, the Compose health profile):
-#   1. OLD   the release in production writes and reads its state;
+#   1. OLD   the previous release writes and reads its state;
 #   2. NEW   the candidate starts on that same volume (the upgrade): healthy, the server key (the auth identity) and the
 #            configuration are unchanged, a mirror it did not touch is byte-identical, every note is still readable through the
 #            authenticated RPC (the harness writes a further note into the work directory with `docker exec`, and the check is that the
