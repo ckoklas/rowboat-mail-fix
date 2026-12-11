@@ -1,6 +1,6 @@
 # B. Correction inventory
 
-Base: upstream `85940ad884f708ceee724f11e596f57aa3af62de` (moved on 2026-12-09 from `23968a38`; no file the corrections change was touched, so every number below is identical against either base, see [K](K-upstream-synchronization-and-harbor-upgrade.md)). Line counts are
+Base of sections 1-6: upstream `85940ad884f708ceee724f11e596f57aa3af62de` (moved on 2026-12-09 from `23968a38`; no file the corrections change was touched, so every number below is identical against either base, see [K](K-upstream-synchronization-and-harbor-upgrade.md)). **Section 7 is the same set re-based onto upstream `893c923b472ac8a09338bdc954834c6327a64ebe` (2026-12-10)**, with its exact footprint; no file the corrections change was touched by upstream's 75 commits since either, so the per-correction numbers also hold there. Line counts are
 measured `git diff --numstat` against the base; "code-only" excludes comment
 and blank lines. Production code is reported separately from tests, docs and
 tooling.
@@ -201,8 +201,8 @@ upstream mechanism. What an owner could drop at a known cost is listed in the
   - Limits: the by-name fallback of an on-demand download (used when the stored attachment id is stale) finds a twin
     only if the listing still reports the id its path was built from; otherwise it answers "Attachment not found in
     message." and never serves another file. A file that an *earlier* build left under the shared plain name is never
-    used for a twin (nothing deployed wrote one: the listing failed in production, and the branch was not deployed
-    before this change). The 12-hex suffix is a hash of a per-message id: a collision between two attachments of one
+    used for a twin (no earlier build wrote one: the listing failed in every earlier candidate, and this
+    work had not been released before this change). The 12-hex suffix is a hash of a per-message id: a collision between two attachments of one
     message is possible in principle and negligible in practice, and so is an attachment whose own name is exactly
     another one's suffixed name (`x_<12 hex>.pdf`; its sender cannot know the Graph id the hash comes from). No code
     checks for either.
@@ -268,7 +268,7 @@ upstream mechanism. What an owner could drop at a known cost is listed in the
   - The search path (`searchThreads`) parses every conversation it has no cached snapshot for, without saving
     attachments: each message with a `cid:` reference costs one listing and one download per inline image there too, and the
     bytes are not kept.
-- **What deploying this activates**: attachment downloading has never run in production, because every listing
+- **What deploying this activates**: attachment downloading has never run in any earlier candidate, because every listing
   returned 400. After it, each message with a real attachment (and each inline image that a message refers to) is
   fetched when its conversation is processed: files up to 25 MiB are saved into `gmail_sync/attachments/` and the
   non-inline ones are listed in the Markdown mirror (inline images above 2 MiB are saved there too instead of being
@@ -281,3 +281,54 @@ upstream mechanism. What an owner could drop at a known cost is listed in the
   `listAttachmentMetadata`/`saveAttachmentToDisk`/`decodeAttachment`, `parseConversationSnapshot` (the attachment block)
   and `downloadAttachment`; PR #1313's two hunks in that file are the import list and one line of `processConversation`
   (checked 2026-12-10), so they do not overlap. Retirement and revert: [G](G-patch-retirement.md).
+
+## 7. The integration candidate on upstream `893c923b` (2026-12-10)
+Branch `integration/rc-20261210-893c923b`: the upstream commit, then these corrections
+replayed unchanged with `git cherry-pick -x` (the origin is the commit on the published branch;
+no commit was edited or conflicted), then integration tests, tooling and documents.
+
+| Correction | Origin commits (published branch) |
+|---|---|
+| Email mirror idempotency | `ec36c45a2` (`fix/email-mirror`) |
+| Outlook delta synchronization and recovery | `e7cf3d791`, `937e764d4` (keep failed conversations recoverable), `ab47d1dc0` (service recovery in every cycle) (`fix/outlook-delta`) |
+| Background AI retry, cooldown, deferral | `554a94b94`, `07ed96772` (defer classification during a pause), `37ff16432` (deferred Gmail threads) (`fix/ai-retry`) |
+| Required-nullable classifier schema | `a02290005` (`fix/ai-retry`) |
+| Outlook attachments | `7b507d774`, `9447ba6b7`, `2308d05db`, `87001c0e2`, `36bd5f99b`, `8e0b21900`, `62c1defe0` (`fix/outlook-attachment-metadata`; the bump `da1da6b24` and its revert `9a4c018c2` cancel and are not replayed) |
+| Integration test fixtures and end-to-end scenarios | carried from the same lineage: the Outlook mirror fixture serves the resumable delta init, the classify mocks export the helpers the AI-retry correction adds, `reliability_integration.test.ts` |
+| Release tooling | `ops/rowboat-fix/` from `fix/production-smoke-harness`, plus this branch's fail-closed gate and the Harbor compatibility tools |
+
+**Retired: none.** Upstream has not implemented any of them ([K](K-upstream-synchronization-and-harbor-upgrade.md) §3).
+**Conflicting: none** with the 75 upstream commits (zero file overlap); open upstream work that would
+conflict later is listed in K §3.
+
+**Exact production-code footprint against the upstream base** (not tests, docs or tooling; measured
+with `git diff` against `893c923b`; "code-only" excludes comment and blank lines):
+
+| File | Status | Lines | Code-only |
+|---|---|---:|---:|
+| `core/src/knowledge/sync_outlook.ts` | M | +727 / −86 | +492 / −74 |
+| `core/src/knowledge/background_ai_backoff.ts` | new | +340 | +229 |
+| `core/src/models/ai-error.ts` | new | +181 | +141 |
+| `core/src/knowledge/build_graph.ts` | M | +101 / −4 | +78 / −3 |
+| `core/src/knowledge/classify_thread.ts` | M | +94 / −8 | +56 / −8 |
+| `core/src/runtime/assembly/headless-app.ts` | M | +79 / −5 | +54 / −3 |
+| `core/src/knowledge/email/markdown_mirror.ts` | new | +46 | +21 |
+| `core/src/knowledge/sync_gmail.ts` | M | +31 / −7 | +22 / −7 |
+| `core/src/models/structured.ts` | M | +16 / −2 | +5 / −2 |
+| `core/src/events/routing.ts` | M | +13 | +9 |
+| `core/src/background-tasks/runner.ts` | M | +12 / −1 | +11 / −1 |
+| `core/src/knowledge/live-note/runner.ts` | M | +12 / −1 | +11 / −1 |
+| `core/src/pre_built/runner.ts` | M | +6 | +5 |
+| `core/src/knowledge/inline_tasks.ts` | M | +2 / −1 | +1 / −1 |
+| `core/src/knowledge/email/store.ts` | M | +1 / −10 | +1 / −8 |
+| `core/src/knowledge/email_importance_feedback.ts`, `email_labels.ts` | M | +1 / −0 each | +1 each |
+| **Total** | 17 files (3 new, 14 modified) | **+1663 / −125** | **+1138 / −108** |
+
+(all under `apps/x/packages/core/src/`). **No** dependency manifest, lockfile, `tsconfig`, Dockerfile,
+configuration schema, SQL or migration, or Harbor file is changed; the 36 production and test paths are the only ones the
+corrections touch. The corrections do persist four additive, optional things (a work-directory file, optional fields of
+`outlook_sync/sync_state.json`, an operator marker file and the attachment files and mirror lines): they are disclosed in
+[K](K-upstream-synchronization-and-harbor-upgrade.md) §4, are unchanged from the previous candidate, and are covered by the
+rollback matrix. The footprint outside production: 19 test files
+(16 new, 3 modified), 37 files of tooling under `ops/rowboat-fix/` and 13 documents under
+`docs/reliability-patches/`; none of them is in the image.
