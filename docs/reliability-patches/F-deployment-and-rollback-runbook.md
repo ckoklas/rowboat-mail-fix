@@ -198,7 +198,7 @@ copies with the **unmodified base** (`scenarios/rollback_consume.test.ts`):
 
 | State the corrected build left | What the original build does | Action needed |
 |---|---|---|
-| New optional fields in `outlook_sync/sync_state.json` (`delta_init`, `pending_conversations`, `blocked`) | ignored, carried along untouched | none |
+| New optional fields in `outlook_sync/sync_state.json` (`delta_init`, which also holds `blocked`, and `pending_conversations`) | ignored, carried along untouched | none |
 | `knowledge_graph_backoff.json` | ignored | none — but see the cooldown row |
 | Initialization **in progress** (checkpoint, no usable cursor) | re-initializes with its own defective `$deltatoken=latest` flow, then repeated full syncs | keep ingestion paused; the corrected build must be redeployed to finish |
 | Initialization **completed** (usable cursor) | continues incrementally from the persisted cursor; already-processed mirrors are not requeued | none |
@@ -357,7 +357,7 @@ repository cannot supply it; none of it is requested here):
 7. How the secrets are injected and whether the sealing key ever rotated.
 8. How many instances run, and any health check or log shipping.
 9. Which Harbor commit is deployed, and whether it carries any non-upstream commit
-   (the deployed source was assumed to be upstream `62a5f2cd`; only its ancestry
+   (the source of a deployed Harbor was assumed to be upstream `62a5f2cd`; only its ancestry
    was verified).
 Until those are answered, a Harbor image built from the official Dockerfile is
 **upstream-equivalent**, not production-equivalent.

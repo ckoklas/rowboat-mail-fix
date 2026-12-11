@@ -37,13 +37,13 @@ conflict, which is also the cheapest proof that nothing overlapped.
    change, compare the file with the accepted lineage (`git rev-parse <ref>:<path>` equal); the only
    differences may be test-only integration fixtures, and those are then carried from the lineage.
 5. Carry the integration test fixtures, the ops tooling and the documents as **separate commits**.
-6. Validate in containers, network off: `ops/rowboat-fix/release-gate.sh <repo> <commit> <base> <worktree> <name>` from a
-   **clean checkout of the commit** (it refuses any other tree; build, test, typecheck, lint, image build, image identity,
-   smoke: **fail-closed**, C; the defaults build the generic production-compatible recipe, and a deployment's own recipe and
-   smoke script plug in through `GATE_BUILD`, `GATE_SMOKE` and `GATE_IMAGE_TAG`), the scenarios (process kill, rollback
-   matrix, every existing suite against an unmodified upstream control), the Harbor compatibility tools (K §5) against a
-   Harbor built from the source commit the deployment runs, and the upgrade/rollback smoke over one volume. After any change to
-   the gate scripts run `test-release-gate.sh` and `test-release-gate-mutants.sh`.
+6. Validate in containers, network off: `ops/rowboat-fix/release-gate.sh <repo> <commit> <base> <tree-name>` (it exports the
+   commit and tests the export, so run `setup-tree.sh` for the same lockfiles first; build, test, typecheck, lint, image build,
+   image identity, smoke: **fail-closed**, C; the defaults build the generic production-compatible recipe on a digest-pinned
+   base image, and a deployment's own recipe and smoke script plug in through `GATE_BUILD`, `GATE_SMOKE` and `GATE_IMAGE_TAG`), the
+   scenarios (process kill, rollback matrix, every existing suite against an unmodified upstream control), the Harbor
+   compatibility tools (K §5) against a Harbor built from the source commit the deployment runs, and the upgrade/rollback
+   smoke over one volume. After any change to the gate scripts run `test-release-gate.sh` and `test-release-gate-mutants.sh`.
 7. Only on the owner's instruction: mirror `main` (`git push origin upstream/main:refs/heads/main`,
    fast-forward only; stop and investigate if it refuses).
 

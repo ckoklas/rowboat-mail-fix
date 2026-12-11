@@ -44,11 +44,15 @@ and no step reported a failure. Steps that cannot run count as failures. Read th
 line, `RELEASE GATE: PASS` or `FAIL`. Other lists run the same way:
 `GATE_STEPS_FILE=scenarios/scenario-i.sh ./full-gate.sh <name> <worktree>`.
 
-`release-gate.sh <repo> <commit> <base> <worktree> <tree-name>` is the overall gate:
-the gate above, `build-rc.sh` and `rc-smoke.sh`, one verdict. `test-release-gate.sh`
-holds the negative controls (a failing build, test, lint, typecheck or smoke step, a
-killed or missing step, a dead container, forged output): run it after any change to
-these scripts.
+`release-gate.sh <repo> <commit> <base> <tree-name>` is the overall gate: it **exports the commit
+itself** (`git archive`, the bytes `build-rc.sh` builds), tests that export (a worktree's modified,
+untracked, ignored or flagged files cannot influence it; the installed dependencies are the one thing
+it does not carry, and come from the tree name's volume: run `setup-tree.sh` for the same lockfiles),
+builds the image, requires the image's revision label to equal the commit, and smoke-tests it: one
+verdict. `test-release-gate.sh` holds the negative controls (a failing build, test, lint, typecheck or
+smoke step, a killed or missing step, a dead container, forged output, the export, the image identity);
+`test-release-gate-mutants.sh` breaks the scripts in 43 ways and requires a control to fail for each.
+Run both after any change to these scripts.
 
 ## Release-candidate image
 ```sh
