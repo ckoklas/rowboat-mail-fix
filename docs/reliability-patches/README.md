@@ -25,5 +25,5 @@ authorizes a deployment.
 
 Branches: `main` (mirror of upstream), `fix/email-mirror`, `fix/outlook-delta`, `fix/ai-retry`,
 `fix/outlook-attachment-metadata`, `fix/production-smoke-harness`, `deployment/stable` (the previous
-release candidate) and `integration/rc-20261210-893c923b` (the previous candidate) and `integration/core-harbor-b7eaaa07` (the candidate for Core and Harbor together).
+release candidate) and `integration/rc-20261210-893c923b` (the previous candidate), `integration/core-harbor-b7eaaa07` (the first Core and Harbor candidate, kept unchanged) and `integration/core-harbor-51ccd2be` (the candidate for Core and Harbor together, on the latest upstream).
 Tooling: `ops/rowboat-fix/`.

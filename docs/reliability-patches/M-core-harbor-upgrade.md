@@ -3,7 +3,8 @@
 Owns: the one upstream commit both Core and Harbor are built from, what changed since the
 previous candidate, which corrections are retained, how the Harbor image is built, the
 rehearsal of Harbor's nine pending database migrations (method, results, locks, failure and
-recovery), the compatibility of this Core with this Harbor, and the three rollback paths.
+recovery), the compatibility of this Core with this Harbor, what was validated about a deployment's
+private startup entrypoint (without describing it), and the three rollback paths.
 Why upstream's changes matter (the base before this one) is in
 [K](K-upstream-synchronization-and-harbor-upgrade.md); the corrections themselves are in
 [B](B-correction-inventory.md); the generic cutover plan is in
@@ -12,14 +13,16 @@ synthetic data. Nothing was run against a production system, nothing is deployed
 nothing here authorizes a deployment.
 
 ## 1. The base
-Upstream `main` was fetched immediately before the branch was cut and again before the final gate; both
-times it was `b7eaaa07df88bca7d7fac06de309ad29c0eda2ad` (2026-12-11 09:42 UTC, merge of
-#1630), with no commit beyond it. **Core and Harbor are both built from that one commit**, which is frozen for this
-release. A fetch after the gate (15:18 UTC) showed three newer upstream commits (merge of #1631, the composer's image tiles): three renderer files
-under `components/spaces/`, nothing in Harbor, Core, shared or any migration. They are not included; take them in the next synchronization.
-Since the previous candidate's base (`893c923b`, [K](K-upstream-synchronization-and-harbor-upgrade.md) §1) it adds 27 commits and changes 192 files: 172 in the
-renderer, 7 in Harbor's server, 2 in Harbor's protocol, 4 in the mobile app, 3 in `shared`,
-1 in the desktop main process, and documents. **No manifest, lockfile or Dockerfile
+Upstream `main` was fetched immediately before the branch was cut and again before the gates; both times it was
+`51ccd2be2e7a3495b51020ea558850cec2053543` (2026-12-11 18:59 UTC, merge of #1638), with no commit beyond it. **Core and Harbor are
+both built from that one commit.** It supersedes `b7eaaa07df88bca7d7fac06de309ad29c0eda2ad` (09:42 UTC, merge of #1630), the base of the
+branch `integration/core-harbor-b7eaaa07`, which is kept unchanged. The 18 commits between them change 17 files: 16 in the renderer
+(the Spaces thread and header, the composer's image tiles, the Huddle orb palette, activity placeholders) and one design document:
+**nothing in Harbor, Core, `shared`, the protocol, a manifest, a lockfile, the Dockerfile or a migration**, so everything validated at
+`b7eaaa07` about the database, the API and the images still applies, and was re-run on the new commit.
+Since the earlier candidate's base (`893c923b`, [K](K-upstream-synchronization-and-harbor-upgrade.md) §1) upstream adds 45 commits and changes 200 files (at `b7eaaa07` it was
+27 commits and 192 files: 172 in the renderer, 7 in Harbor's server, 2 in Harbor's protocol, 4 in the mobile app, 3 in `shared`,
+1 in the desktop main process, and documents). **No manifest, lockfile or Dockerfile
 changed** (no dependency change, in either workspace). No file the corrections touch changed
 (zero overlap).
 
@@ -31,10 +34,12 @@ What matters for the database and the API is small and is all in Harbor:
 - Message links in `shared`, and one IPC file in the desktop main process (not in the headless image).
 
 ## 2. The corrections (retained unchanged, none retired)
-The branch `integration/core-harbor-b7eaaa07` replays the previous candidate's 31 commits onto
-the new base with `git cherry-pick -x`; all applied without a conflict, and outside the paths upstream changed the
-tree is identical to the previous candidate. Upstream has no equivalent of any correction (they
-touch Outlook, the email mirror, AI retry and the attachment parser; upstream's changes
+The branch `integration/core-harbor-51ccd2be` starts from the clean upstream commit and replays, in their original order with
+`git cherry-pick -x`, the previous candidate's 31 commits (15 of them change 17 production files, +1,663/-125 lines; the rest are tests, validation tooling and
+documents) and the three commits of that candidate that carry the Harbor tooling and this document (34 commits); none conflicted. **Verified:** `git range-diff` pairs all 34 and shows only the added
+provenance line in each message; the cumulative diff of the corrections against the base is byte-identical on the old and the new
+branch (same SHA-256), and the difference between the two branch tips is exactly upstream's own `b7eaaa07..51ccd2be` diff. Upstream
+has no equivalent of any correction (they touch Outlook, the email mirror, AI retry and the attachment parser; upstream's changes
 touch none of it), so [G](G-patch-retirement.md) retires nothing. The `fix/outlook-send-integrity`
 investigation is a separate workstream and is not in this branch (no email-sending, draft-cleanup or local
 usage-accounting change). **Expected future conflicts:** none at this base; the files with the most upstream
@@ -49,10 +54,8 @@ the moving tag `node:22-slim`; the digest actually used is recorded in the build
 Every runtime fact the Dockerfile does not pin (environment, ports, networks, proxy, PostgreSQL and the
 identity provider) belongs to the deployment and is deliberately not baked in.
 
-**The deployment's private launch module is not in this repository and was not available to this work.** Upstream
-has no reference to such a module (`grep` over the whole tree finds none), so the interface it is loaded through is
-not known here. It was therefore neither reconstructed nor simulated; its loading is **not validated** and is the first
-item in section 8.
+**The deployment starts Harbor through a private startup entrypoint that is not in this repository** and is never part of an image or
+a release asset. Its contents are deliberately not described here. What was run against this exact image is in section 5a.
 
 ## 4. The migration rehearsal
 `ops/rowboat-fix/harbor/rehearsal.sh` runs PostgreSQL 17.12, a synthetic OIDC server and a test
@@ -86,13 +89,13 @@ applies nothing. The schema gains seven tables (`profile_emails`, `slack_import_
 `slack_profile_links`, `slack_suggestions`, `space_agent_wake_runs`, `space_agent_wake_ups`: 47 columns, 18 constraints and 13 indexes between
 them) and three indexes on existing tables (083-085). No migration adds a backfill marker. (Start-up still runs Harbor's idempotent asset-search backfill, as the previous release did.)
 
-**Durations.** Each migration's wall time on the baseline was 72-114 ms; most of that is the runner re-walking the 77 already-applied
+**Durations.** Each migration's wall time on the baseline was 49-89 ms; most of that is the runner re-walking the 77 already-applied
 entries (one transaction and advisory lock each), so it is an upper bound for the migration itself. On a scratch copy with 200,000 rows
-each in `agent_connection_threads`, `memberships` and `messages` (10% with a session title), the builds took about 0.13 s (083), 0.88 s (084)
-and 0.14 s (085) (the same order in two runs). The scratch rows are copies of one seeded row with unique keys, so they share one
+each in `agent_connection_threads`, `memberships` and `messages` (10% with a session title), the builds took 127 ms (083), 791 ms (084)
+and 148 ms (085) (the same order as the previous candidate's two runs of the same tooling). The scratch rows are copies of one seeded row with unique keys, so they share one
 `workspaceId`, one space and one title pattern: the figures are lower bounds for realistic data. A concurrent single-row writer
-to the table being indexed was blocked for 84, 829 and 118 ms (the whole build); a concurrent reader of **that same table** never waited more than
-2 ms. These are the non-`CONCURRENTLY` builds the migrations specify. The release in use has a few rows in these tables, so production is
+to the table being indexed was blocked for 87, 742 and 118 ms (most of each build); a concurrent reader of **that same table** never waited more than
+3 ms. These are the non-`CONCURRENTLY` builds the migrations specify. The release in use has a few rows in these tables, so production is
 expected to take milliseconds; that is an expectation, not a measurement of production.
 
 **Failure and recovery** (every case starts from a clone of the baseline; the runner commits each migration in its own
@@ -118,7 +121,7 @@ Harbor trees and the Core client from the synced sources before it runs, so the 
 
 ## 5. Core and Harbor together
 **Image lifecycle** (`ops/rowboat-fix/harbor/lifecycle.sh`, PostgreSQL 17.12, synthetic OIDC server, internal network):
-the release-in-use Harbor image (**an upstream-equivalent rebuild of `62a5f2cd`, not the production image, which loads the private launch module**) serves the baseline (17 checks); the candidate image migrates it at start (ledger +9) and passes
+the release-in-use Harbor image (**an upstream-equivalent rebuild of `62a5f2cd`, not the production image, which carries the owner's private deployment configuration**) serves the baseline (17 checks); the candidate image migrates it at start (ledger +9) and passes
 the full API check (41 checks); after `docker restart` the ledger is byte-identical and the check passes again; the same under a
 read-only root filesystem with all capabilities dropped and `no-new-privileges` (an illustrative profile; the owner's approved profile is not known
 here). Upstream's image sets no `USER`: the container runs as root, and the blob volume was written as root.
@@ -137,15 +140,57 @@ the new-Harbor check pointed at the old image.
 | Core | Harbor | Result |
 |---|---|---|
 | this candidate | this candidate | control run: 35 routes validated, 19 skipped (they need ids or bodies the probe cannot seed); the full API check above covers search, MCP and Huddle |
-| this candidate | previous candidate's Harbor (`893c923b`) | 35 routes the same; none breaking; 6 refused (403/404 by design), 19 skipped |
 | this candidate | an upstream-equivalent rebuild of the release in use (`62a5f2cd`) | **per-space search breaks** (3 rows: its answers lack `spaceId`), 6 routes absent (org search, tool route, team, Slack), 28 the same |
-| the release in use's Core (`deployment/stable`) | this candidate's Harbor | 32 routes the same, none breaking or different, 3 refused, 17 skipped |
+| the release in use's Core (`deployment/stable`) | this candidate's Harbor | 32 routes the same, none breaking or different, 3 refused, 17 skipped (run with `PROBE_TREE` set to the candidate: the older tree has no probe script) |
 
 So **Harbor must be upgraded first**, then Core. A Core from this branch must not run against the old Harbor. The same
 old-Core-on-new-Harbor direction is what holds between the two steps of a cutover.
 
-**What was not tested** (section 8): the real identity provider, the reverse proxy, the private launch module, the real
+**What was not tested** (section 8): the real identity provider, the reverse proxy, the real
 database size, live Slack, and any provider.
+
+## 5a. The deployment's private startup entrypoint, run against this image
+The deployment starts Harbor through a startup entrypoint that is private: it is not in this repository, not in any image and not in
+any release asset, and what it does is deliberately not described here. It was run against this exact Harbor image by a private
+harness kept outside every repository (the file verified by SHA-256 before each run and mounted read-only), on synthetic data only, in
+containers under the owner's stated non-root hardening profile with a `/healthz` container health check (the deployment's own
+health-check timing was not available; a 30 s interval was used for the main run). **104 checks passed, 0 failed.** What the run shows
+that concerns Harbor and this image, and not the entrypoint's own logic:
+- *Compatibility.* The image starts and becomes healthy under that profile; the existing organization's data is unchanged (a row digest
+  of every baseline table); exactly the nine migrations apply; the schema afterwards is **identical** to the one the plain `migrate()`
+  reference produces (tables, columns, indexes, constraints, sequences, triggers, functions, extensions, views), so the entrypoint adds
+  no schema; the 41-check API run (section 5) passes through it; a blob written through the API is on disk, owned by the profile's uid,
+  and reads back byte-identical after a restart; a restart reapplies nothing; SIGTERM ends it with exit code 0 in under a second.
+- *Rollback and upgrade-again* (section 6) were repeated through it: the stand-in previous image on the migrated database, on a restored
+  dump, and the candidate migrating the restored database again.
+- *A fresh, empty database* bootstraps, passes the full 41-check run, and a restart changes nothing. **An edge case in upstream's own
+  migrations:** on a fresh database migration `067-orgs-return` always creates a default organization from Harbor's deployment variables
+  (`HARBOR_NAME`, `AUTH_ISSUER`, `APEX_DOMAIN` or `HARBOR_ADDRESS`). Left unset, or set to a name other than the host a bootstrap wants,
+  it is an empty organization with no domain that nothing routes to. If `APEX_DOMAIN` (or `HARBOR_ADDRESS`) equals that host, the default
+  organization takes the host first and a bootstrap that provisions its own organization for it cannot (reproduced with and without
+  `AUTH_ISSUER`). No code change is needed: do not set those variables to the organization's host on the first boot of an empty database. An
+  existing or restored database never runs 067 again.
+- *Two `migrate()` calls* (a caller's own, then Harbor's start-up one): the second leaves the ledger byte-identical and issues no write
+  except the idempotent `create table if not exists schema_migrations`; Harbor's own start-up call after it changes nothing. A caller that
+  reads the organization directory before Harbor's start-up migration needs its own call on an empty database (the lookup fails without
+  it); on an existing database it is redundant. Nothing was removed.
+- *Concurrent first boots.* Two instances started together on an empty database both came up healthy with one organization (the leg does
+  not establish that they raced on the check-then-create). That window was therefore **forced** directly: three simultaneous
+  `createOrg` calls for one host leave exactly one organization and refuse each loser whole (`already routes`).
+- *Interrupted and failing migrations.* A Harbor killed (SIGKILL) while its last migration was blocked on a lock (86 of 87 ledger rows)
+  left no open transaction, and the ledger was still 86 rows after the lock was released (the migration in flight did not commit); the next
+  start completed to the reference schema. A migration made to fail stopped the start with a non-zero exit, and after the cause was removed
+  the next start completed to the reference schema.
+- *Signals.* A SIGTERM sent 0.3 s after start was still ignored after 20 s: Node running as the container's first process ignores the
+  signal until the entrypoint has installed its handler, which happens after the migrations. A `docker stop` during a migration therefore
+  waits for its timeout and then kills; the interrupted-migration result above is why that is safe for the data.
+- *No secret in logs:* neither the synthetic sealing key nor the database password appears in the log of the main run, the fresh,
+  concurrent, interrupted or failing boots.
+- *Negative controls* of the harness: a stub that exits immediately and a stub that only answers `/healthz` each make it fail (18 and 11
+  failing checks, exit 1). They cover the main scenario only; some later legs have their own controls, others do not.
+**Limits.** The health check was this harness's own `node` probe: the image has no `curl`, `wget` or `nc`, so a Compose health check that
+uses one of them would fail on this image whatever Harbor does. `/healthz` answers 200 as soon as the server listens, so health proves
+"listening", not "serving every org". The path and command the deployment uses were taken from the owner's description, not observed.
 
 ## 6. Rollback (three different things)
 Reverting an image does **not** revert the database. Verified on the lifecycle run:
@@ -167,10 +212,15 @@ only. **A Core backup is not a Harbor backup** and the reverse.
 In `ops/rowboat-fix/harbor/`: `rehearsal.sh`/`.mjs` (section 4), `baseline.mjs`, `seed.mjs`, `fake-as.mjs` (a synthetic OIDC
 authorization server that mints tokens for anyone: private test networks only), `build-harbor.sh`, `lifecycle.sh`,
 `lifecycle-seed.mjs`, `api-check.mjs`, `test-rehearsal-control.sh`. All of it runs offline except `pnpm install` during an image build, uses no production
-volume, credential or address, and labels what it creates `rowboatfix=1`.
+volume, credential or address, and labels what it creates `rowboatfix=1`. The harness of section 5a is private and is not in this repository.
 
 ## 8. Not done, and open prerequisites
-- **The private launch module** is required before a production Harbor can be built and has not been validated (section 3).
+- The private startup entrypoint was run against this image on synthetic data (section 5a), not in the deployment: the real identity
+  provider, reverse proxy, Compose file and health-check command and timing were not exercised; a start-up SIGTERM is ignored until the
+  entrypoint's handler exists.
+- The Harbor image build came entirely from the build cache (`apps/harbor` is byte-identical between `b7eaaa07` and `51ccd2be`), so its
+  layers are those of the previous build with a new revision label.
+- The images are labelled with the gated commit; the branch tip is a later, documents-only commit.
 - The "release in use" Harbor image in every rollback leg is an upstream-equivalent rebuild, not the production image.
 - The identity provider, reverse proxy, wildcard host routing and TLS of the real deployment were not exercised (a generic RFC 8414
   server stood in for the identity provider).
