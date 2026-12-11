@@ -9,10 +9,14 @@
 // synthetic data only), walks every GET route of the protocol it is given that it can fill in, calls the server, and validates each
 // answer with that protocol's response schema, which is exactly what the client does. Run it against a Harbor built from this tree
 // (the control) and against a Harbor built from an older tree, both with THIS tree's protocol. `compare` then classifies each route:
-//   same      both answer and both parse
-//   absent    the route does not exist on the other Harbor (404): a feature of the new core that needs the new Harbor
-//   BREAKING  the other Harbor answers but its response fails the new schema: the new core cannot read it
-//   DIFFERENT any other disagreement (a status, a code)
+//   same        both answer and BOTH answers validate against the new schema (the only class that counts as checked)
+//   refused     both Harbors give the same non-OK answer (a 403 for this member, a 404 on both): nothing was validated
+//   unvalidated both answer with something that is not JSON: not checked
+//   absent      the route does not exist on the other Harbor (404): a feature of the new core that needs the new Harbor
+//   BREAKING    the other Harbor answers but its response fails the new schema: the new core cannot read it
+//   CONTROL     the CONTROL itself failed (its answer broke its own schema, or it errored): the run proves nothing
+//   DIFFERENT   any other disagreement (a status, a code)
+// Rows are the GET routes of the protocol plus a few extra checks that need seeded data (search with hits, the tool route).
 // It reads a server it is pointed at and writes only seeded synthetic rows to that throwaway server. Offline: loopback only.
 // Limits: GET routes only (request-side compatibility is read from the protocol diff), no live WebSocket events, and a route
 // whose path parameters or required query cannot be seeded here is listed as skipped, not as compatible.
@@ -25,26 +29,30 @@ if (mode === 'compare') {
   const [controlFile, otherFile] = args;
   const control = new Map(JSON.parse(readFileSync(controlFile, 'utf8')).map((r) => [r.id, r]));
   const other = new Map(JSON.parse(readFileSync(otherFile, 'utf8')).map((r) => [r.id, r]));
-  const counts = { same: 0, absent: 0, BREAKING: 0, DIFFERENT: 0, skipped: 0 };
+  const counts = { same: 0, refused: 0, unvalidated: 0, absent: 0, BREAKING: 0, DIFFERENT: 0, CONTROL: 0, skipped: 0 };
   const rows = [];
   for (const [id, c] of control) {
     const o = other.get(id);
     let cls;
     if (c.verdict === 'skipped') cls = 'skipped';
+    else if (c.verdict === 'contract-fail' || /^http-5/.test(c.verdict)) cls = 'CONTROL';
     else if (c.verdict === 'ok' && o?.verdict === 'ok') cls = 'same';
+    else if (c.verdict === 'unvalidated' && o?.verdict === 'unvalidated') cls = 'unvalidated';
     else if (c.verdict !== 'not-found' && o?.verdict === 'not-found') cls = 'absent'; // the control has the route (even if it refuses this member)
     else if (c.verdict === 'ok' && o?.verdict === 'contract-fail') cls = 'BREAKING';
-    else if (c.verdict === o?.verdict) cls = 'same';
+    else if (o && c.verdict === o.verdict) cls = 'refused';
     else cls = 'DIFFERENT';
     counts[cls]++;
-    rows.push({ id, cls, control: c.verdict, other: o?.verdict ?? 'missing', detail: o?.detail ?? c.detail ?? '' });
+    rows.push({ id, cls, extra: !!c.extra, control: c.verdict, other: o?.verdict ?? 'missing', detail: o?.detail ?? c.detail ?? '' });
   }
-  for (const r of rows.filter((x) => x.cls !== 'same' && x.cls !== 'skipped')) {
+  for (const r of rows.filter((x) => !['same', 'skipped', 'refused', 'unvalidated'].includes(x.cls))) {
     console.log(`${r.cls.padEnd(9)} ${r.id}  control=${r.control}  other=${r.other}${r.detail ? `  (${r.detail})` : ''}`);
   }
-  console.log(`routes: ${rows.length}; ${Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(', ')}`);
+  const extras = rows.filter((x) => x.extra).length;
+  console.log(`rows: ${rows.length} (${rows.length - extras} GET routes + ${extras} extra checks); ${Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(', ')}`);
+  console.log(`validated against the new schema on BOTH Harbors: ${counts.same}; not validated: ${counts.refused + counts.unvalidated + counts.skipped} (refused ${counts.refused}, unvalidated ${counts.unvalidated}, skipped ${counts.skipped})`);
   console.log(`skipped (needs ids or a query the probe cannot seed): ${rows.filter((x) => x.cls === 'skipped').map((x) => x.id).join(', ') || 'none'}`);
-  process.exit(counts.BREAKING + counts.DIFFERENT > 0 ? 1 : 0);
+  process.exit(counts.BREAKING + counts.DIFFERENT + counts.CONTROL > 0 ? 1 : 0);
 }
 
 if (mode !== 'probe') {
@@ -94,13 +102,14 @@ const QUERY_FIXTURES = {
   listCalendarEntries: { from: '2026-01-01T00:00:00Z', to: '2027-01-01T00:00:00Z' },
 };
 const results = [];
-const record = (id, method, path, verdict, status, detail = '') => results.push({ id, method, path, verdict, status, detail });
+let extraChecks = false; // set once the generic walk is over: the rows after it are the extra checks
+const record = (id, method, path, verdict, status, detail = '') => results.push({ id, method, path, verdict, status, detail, ...(extraChecks ? { extra: true } : {}) });
 
 async function check(id, route, path) {
   const r = await call(route.method, path);
   if (r.status === 404) return record(id, route.method, path, 'not-found', r.status, r.json?.error?.code ?? '');
   if (r.status !== 200) return record(id, route.method, path, `http-${r.status}`, r.status, r.json?.error?.code ?? r.text.slice(0, 80));
-  if (!r.type.includes('json') || r.json === undefined) return record(id, route.method, path, 'ok', 200, 'not JSON: not validated');
+  if (!r.type.includes('json') || r.json === undefined) return record(id, route.method, path, 'unvalidated', 200, 'not JSON');
   const parsed = route.response.safeParse(r.json);
   if (parsed.success) return record(id, route.method, path, 'ok', 200);
   const issue = parsed.error.issues[0];
@@ -129,6 +138,7 @@ for (const [name, route] of Object.entries(routes)) {
   await check(name, route, path);
 }
 
+extraChecks = true;
 // --- the cases the walk cannot reach on its own: hits that exist, and the tool route --------------------------------------
 if (routes.search) {
   await check('search:message-hits', routes.search, `/v1/spaces/${ctx.spaceId}/search?q=zebra`);
