@@ -104,9 +104,12 @@ deps`, `build:headless`) are unchanged.
 **Harbor (a separate service; affected only when Harbor itself is upgraded):**
 - **Dependencies:** `yauzl` and `@types/yauzl` added to `apps/harbor/packages/server`
   (`apps/harbor/pnpm-lock.yaml` gains those entries and `pend`). The image's Harbor build stage
-  installs from that lockfile. It does not reach the core image: no non-test code of the core, the server or the spaces-client
-imports the Harbor *server* package (`@rowboat/harbor`; only the protocol and the agent runtime are linked in), and the headless build
-bundles the server into one file and installs only `node-pty` on the target (`apps/x/apps/server/scripts/build-headless.mjs`).
+  installs from that lockfile. **It has no effect on the core image.** The core has its own, older dependency on
+`yauzl ^3.4.0` (`apps/x/packages/core/package.json`, used by `core/src/apps/installer.ts`, present at the previous base too), so the
+server bundle has always contained `yauzl`, and the image does (checked in the built image: the string occurs in
+`rowboat-server.cjs`, with no `yauzl` directory, since only `node-pty` is installed beside the bundle). Harbor's new `yauzl` is a different
+manifest, and `apps/x/pnpm-lock.yaml` is unchanged between the two bases. No non-test code of the core, the server or the spaces-client
+imports the Harbor *server* package (`@rowboat/harbor`; only the protocol and the agent runtime are linked in).
 - **Migrations** (read from `migrations.ts`; not rehearsed on PostgreSQL this time). Seven
   entries are new against the previous base; against the deployed `62a5f2cd` there is also 078.
   | id | What it does | Touches an existing table? |
