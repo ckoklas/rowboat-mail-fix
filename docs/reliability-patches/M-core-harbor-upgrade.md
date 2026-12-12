@@ -13,9 +13,18 @@ synthetic data. Nothing was run against a production system, nothing is deployed
 nothing here authorizes a deployment.
 
 ## 1. The base
-Upstream `main` was fetched immediately before the branch was cut and again before the gates; both times it was
-`51ccd2be2e7a3495b51020ea558850cec2053543` (2026-12-11 18:59 UTC, merge of #1638), with no commit beyond it. **Core and Harbor are
-both built from that one commit.** It supersedes `b7eaaa07df88bca7d7fac06de309ad29c0eda2ad` (09:42 UTC, merge of #1630), the base of the
+**Final base (2026-12-12): upstream `2c41ab5f9b432d8df257ac7f45a03453d1325288`** (02:03 UTC, merge of #1639). The branch `integration/core-harbor-2c41ab5`
+is an ordinary merge of it into `integration/core-harbor-51ccd2be` (no rebase, no rewrite: all 36 commits of the earlier branch stay ancestors with
+their SHAs). The two upstream commits since `51ccd2be` (#1639 "one Tabs, a real space menu, dialog sizes, settings rows and one shortcut
+registry") change 119 files: 115 in the renderer, `menu.ts` in the desktop main process, and a new shortcut registry with its test in `shared`.
+**Nothing in `apps/harbor`, the headless Core server, a protocol, a manifest, a lockfile, the Dockerfile or a migration**, and no file a
+correction touches (zero overlap): the corrections' cumulative diff against upstream is byte-identical before and after the merge (same SHA-256),
+and the difference between the two branch tips is exactly upstream's own `51ccd2be..2c41ab5` diff. `shared` is built into the Core image, so
+the Core image's content changes; the Harbor image's layers do not (only its revision label). The paragraphs below describe the previous base
+and still hold for everything they cover.
+
+Before that, the branch `integration/core-harbor-51ccd2be` was cut from upstream `main`, fetched immediately before the branch was cut and again before the gates; both times it was
+`51ccd2be2e7a3495b51020ea558850cec2053543` (2026-12-11 18:59 UTC, merge of #1638), with no commit beyond it. It supersedes `b7eaaa07df88bca7d7fac06de309ad29c0eda2ad` (09:42 UTC, merge of #1630), the base of the
 branch `integration/core-harbor-b7eaaa07`, which is kept unchanged. The 18 commits between them change 17 files: 16 in the renderer
 (the Spaces thread and header, the composer's image tiles, the Huddle orb palette, activity placeholders) and one design document:
 **nothing in Harbor, Core, `shared`, the protocol, a manifest, a lockfile, the Dockerfile or a migration**, so everything validated at
@@ -34,7 +43,7 @@ What matters for the database and the API is small and is all in Harbor:
 - Message links in `shared`, and one IPC file in the desktop main process (not in the headless image).
 
 ## 2. The corrections (retained unchanged, none retired)
-The branch `integration/core-harbor-51ccd2be` starts from the clean upstream commit and replays, in their original order with
+The branch `integration/core-harbor-51ccd2be` (kept unchanged; the final branch merges upstream into it) starts from the clean upstream commit and replays, in their original order with
 `git cherry-pick -x`, the previous candidate's 31 commits (15 of them change 17 production files, +1,663/-125 lines; the rest are tests, validation tooling and
 documents) and the three commits of that candidate that carry the Harbor tooling and this document (34 commits); none conflicted. **Verified:** `git range-diff` pairs all 34 and shows only the added
 provenance line in each message; the cumulative diff of the corrections against the base is byte-identical on the old and the new
@@ -217,8 +226,10 @@ Reverting an image does **not** revert the database. Verified on the lifecycle r
    lost. Rehearsed: a custom-format dump of the baseline restored into a **fresh PostgreSQL 17.12** reproduced the row counts and
    the ledger (ids and timestamps) exactly; the previous image started on it and passed its check; and the candidate image then
    migrated that restored database again to the same final state (so a retry is possible).
-The previous Harbor image in these legs is a stand-in; the exact production image can be tested the same way, once the owner supplies it privately (the export and
-transfer procedure is owner-operated and private; the harness refuses to run unless the loaded image has exactly the expected ID).
+The lifecycle legs above use a stand-in for the previous Harbor image. The rollback legs were then **re-run with the exact image the release in use runs**
+(exported and transferred privately by the owner; the harness refuses to run unless the loaded image has exactly the expected ID and platform), with the
+deployment's private startup entrypoint as the command: the old image started healthy on the migrated database and on the restored one, left both ledgers
+untouched and passed its operations check, and the candidate then migrated the restored database again to the reference schema (80 checks, none failing).
 There is no down-migration and none should be written. The owner-operated backup and restore procedure (what to capture, how to
 verify it, the order of the restore) is private and lives outside this repository; it was rehearsed against synthetic containers
 only. **A Core backup is not a Harbor backup** and the reverse.
@@ -232,10 +243,10 @@ volume, credential or address, and labels what it creates `rowboatfix=1`. The ha
 ## 8. Not done, and open prerequisites
 - The private startup entrypoint was run against this image on synthetic data (section 5a), not in the deployment: the real identity
   provider, reverse proxy and Compose file were not exercised; the health check was reproduced from the owner's description.
-- The Harbor image build came entirely from the build cache (`apps/harbor` is byte-identical between `b7eaaa07` and `51ccd2be`), so its
+- The Harbor image build came entirely from the build cache (`apps/harbor` is byte-identical between `b7eaaa07` and `2c41ab5`), so its
   layers are those of the previous build with a new revision label.
-- The "release in use" Harbor image in every rollback leg is an upstream-equivalent rebuild, not the production image. Testing the exact image awaits the owner's private export
-  (section 6); nothing was transferred or accessed.
+- The lifecycle legs' previous image is an upstream-equivalent rebuild; the exact-image rollback legs (section 6) ran once, against the Harbor image of the
+  previous commit and again against the final one. Nothing was accessed on the deployment's server.
 - The identity provider, reverse proxy, wildcard host routing and TLS of the real deployment were not exercised (a generic RFC 8414
   server stood in for the identity provider).
 - Production's actual table sizes, load and concurrent users were not measured.
